@@ -64,7 +64,11 @@ const choices = [
             />
         </label>
         <div
-            v-for="choice in choices"
+            v-for="choice in choices.filter(
+                (choice) =>
+                    !page.props.retailOnly ||
+                    !['channel', 'delivery_status'].includes(choice.key),
+            )"
             :key="choice.key"
             class="grid gap-1 text-sm"
         >

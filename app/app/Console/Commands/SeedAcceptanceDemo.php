@@ -24,8 +24,21 @@ class SeedAcceptanceDemo extends Command
 
             return self::FAILURE;
         }
+        $role = DB::selectOne('SELECT current_database() AS database, current_user AS role, rolsuper, rolbypassrls FROM pg_roles WHERE rolname=current_user');
+        if ($role->database !== 'sas_san_test' || $role->role !== 'sas_runtime' || $role->rolsuper || $role->rolbypassrls
+            || ! in_array(config('mail.default'), ['log', 'array'], true)) {
+            $this->error('Acceptance requires restricted sas_runtime and mail log/array.');
+
+            return self::FAILURE;
+        }
         $output = $this->argument('output');
-        if (! is_string($output)) {
+        if (! is_string($output) || is_link($output)) {
+            return self::FAILURE;
+        }
+        $directory = realpath(dirname($output));
+        if ($directory === false || str_starts_with(strtolower($directory.DIRECTORY_SEPARATOR), strtolower(public_path().DIRECTORY_SEPARATOR))) {
+            $this->error('Acceptance credentials require an existing private output directory.');
+
             return self::FAILURE;
         }
         $suffix = Str::lower(Str::random(8));
@@ -69,7 +82,7 @@ class SeedAcceptanceDemo extends Command
                     'yape_instructions' => 'DEMOSTRACIÓN: no realizar pagos reales.',
                     'bcp_instructions' => 'DEMOSTRACIÓN: no realizar pagos reales.',
                 ];
-                $id = DB::table('tenants')->insertGetId(['name' => $name, 'slug' => 'demo-'.$slug.'-'.$suffix, 'settings' => json_encode($settings)]);
+                $id = DB::table('tenants')->insertGetId(['name' => $name, 'slug' => 'demo-'.$slug.'-'.$suffix, 'plan' => 'negocio', 'settings' => json_encode($settings)]);
                 DB::table('memberships')->insert(['tenant_id' => $id, 'user_id' => $admin->id, 'role' => 'owner']);
                 DB::select("select set_config('app.tenant_id', ?, true)", [(string) $id]);
                 DB::table('coupons')->insert([
@@ -117,18 +130,61 @@ class SeedAcceptanceDemo extends Command
             $newOwner->forceFill(['email_verified_at' => now()])->save();
             DB::table('memberships')->insert(['tenant_id' => $companies['moda']['id'], 'user_id' => $newOwner->id, 'role' => 'owner']);
 
+            $roles = $this->roleFixtures($companies, $suffix);
+
             return [
                 'accounts' => [
                     'newOwner' => ['email' => $newOwner->email, 'password' => $newPassword],
                     'admin' => ['id' => $admin->id, 'name' => $admin->name, 'email' => $admin->email, 'password' => $adminPassword, 'totp' => $adminTotp, 'role' => 'store_owner'],
                     'superadmin' => ['id' => $superAdmin->id, 'name' => $superAdmin->name, 'email' => $superAdmin->email, 'password' => $superAdminPassword, 'totp' => $superAdminTotp, 'role' => 'platform_owner'],
+                    ...$roles['accounts'],
                 ],
                 'companies' => $companies,
+                'fixtures' => $roles['fixtures'],
             ];
         });
         file_put_contents($output, json_encode($result, JSON_THROW_ON_ERROR));
         $this->info('Synthetic fixtures created in sas_san_test. Credentials were not printed.');
 
         return self::SUCCESS;
+    }
+
+    /**
+     * @param  array<string, array{id: int, slug: string}>  $companies
+     * @return array{accounts: array<string, array<string, mixed>>, fixtures: array<string, mixed>}
+     */
+    private function roleFixtures(array $companies, string $suffix): array
+    {
+        $tenant = $companies['moda']['id'];
+        DB::select("select set_config('app.tenant_id', ?, true)", [(string) $tenant]);
+        $warehouse = (int) DB::table('warehouses')->where('tenant_id', $tenant)->orderBy('id')->value('id');
+        $product = (int) DB::table('products')->where('tenant_id', $tenant)->orderBy('id')->value('id');
+        $accounts = [];
+        $buyers = [];
+        $names = ['cashier' => 'Caja de demostración', 'secondCashier' => 'Segunda caja de demostración', 'warehouse' => 'Almacén de demostración', 'catalog' => 'Catálogo de demostración', 'buyer' => 'Cliente online de demostración', 'otherBuyer' => 'Otro cliente de demostración'];
+        foreach (['cashier', 'secondCashier', 'warehouse', 'catalog', 'buyer', 'otherBuyer'] as $role) {
+            $password = Str::random(36);
+            $user = User::create(['name' => $names[$role], 'email' => strtolower($role).'-'.$suffix.'@example.test', 'password' => Hash::make($password)]);
+            $user->forceFill(['email_verified_at' => now()])->save();
+            $account = ['id' => $user->id, 'email' => $user->email, 'password' => $password];
+            if (! in_array($role, ['buyer', 'otherBuyer'], true)) {
+                $secret = (new Google2FA)->generateSecretKey();
+                $user->forceFill(['two_factor_secret' => encrypt($secret), 'two_factor_confirmed_at' => now()])->save();
+                DB::table('memberships')->insert(['tenant_id' => $tenant, 'user_id' => $user->id, 'role' => $role === 'secondCashier' ? 'cashier' : $role, 'warehouse_ids' => in_array($role, ['cashier', 'secondCashier', 'warehouse'], true) ? json_encode([$warehouse]) : null]);
+                $account['totp'] = $secret;
+            } else {
+                $buyers[$role] = DB::table('customers')->insertGetId(['tenant_id' => $tenant, 'user_id' => $user->id, 'name' => $user->name, 'email' => $user->email, 'phone' => '000000000']);
+            }
+            $accounts[$role] = $account;
+        }
+        $history = [];
+        foreach (range(1, 26) as $index) {
+            $id = (string) Str::uuid();
+            DB::table('orders')->insert(['id' => $id, 'tenant_id' => $tenant, 'warehouse_id' => $warehouse, 'customer_id' => $buyers['buyer'], 'channel' => 'web', 'status' => 'cancelled', 'delivery_method' => 'pickup', 'customer_name' => 'Historial sintético '.$index, 'phone' => '000000000', 'subtotal_minor' => 3500, 'discount_minor' => 0, 'delivery_minor' => 0, 'total_minor' => 3500, 'tracking_hash' => hash('sha256', Str::random(64)), 'created_at' => now()->subDays($index), 'expires_at' => now()->subDays($index)->addMinutes(30)]);
+            $history[] = $id;
+        }
+        $accounts['registerBuyer'] = ['email' => 'register-'.$suffix.'@example.test', 'password' => Str::random(36)];
+
+        return ['accounts' => $accounts, 'fixtures' => ['warehouse_id' => $warehouse, 'product_id' => $product, 'buyer_customer_id' => $buyers['buyer'], 'other_buyer_customer_id' => $buyers['otherBuyer'], 'buyer_history' => $history]];
     }
 }

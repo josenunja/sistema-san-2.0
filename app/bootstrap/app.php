@@ -2,6 +2,7 @@
 
 use App\Http\Middleware\HandleAppearance;
 use App\Http\Middleware\HandleInertiaRequests;
+use App\Http\Middleware\RetailDesktop;
 use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\SingleBusiness;
 use App\Http\Middleware\StartPageSession;
@@ -24,6 +25,7 @@ return Application::configure(basePath: dirname(__DIR__))
 
         $middleware->web(append: [
             SecurityHeaders::class,
+            RetailDesktop::class,
             SingleBusiness::class,
             HandleAppearance::class,
             HandleInertiaRequests::class,

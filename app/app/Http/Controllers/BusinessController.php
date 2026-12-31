@@ -4,8 +4,11 @@ namespace App\Http\Controllers;
 
 use App\Services\BusinessLimits;
 use App\Services\Commerce;
+use App\Services\DesktopBackupStatus;
 use App\Services\Invitations;
+use App\Services\PaymentMethods;
 use App\Services\Purchasing;
+use App\Services\RetailTerminal;
 use App\Services\ScheduledPrices;
 use App\Services\WarehouseAccess;
 use Illuminate\Database\Query\Builder;
@@ -20,15 +23,15 @@ use Inertia\Response;
 
 class BusinessController extends Controller
 {
-    private const SECTIONS = ['resumen', 'inventario', 'compras', 'pedidos', 'pos', 'caja', 'clientes', 'promociones', 'configuracion', 'auditoria'];
+    private const SECTIONS = ['resumen', 'inventario', 'compras', 'pedidos', 'pos', 'caja', 'clientes', 'promociones', 'configuracion', 'auditoria', 'reportes'];
 
     private function allowed(Request $request, string $action): void
     {
         $role = $request->attributes->get('membership')->role;
         $allowed = match ($role) {
             'owner' => true,
-            'cashier' => in_array($action, ['pedidos', 'pos', 'caja', 'clientes', 'open_cash', 'close_cash', 'pos_sale', 'payment', 'customer'], true),
-            'warehouse' => in_array($action, ['inventario', 'receipt', 'transfer', 'receive_transfer'], true),
+            'cashier' => in_array($action, ['pedidos', 'pos', 'caja', 'clientes', 'reportes', 'open_cash', 'close_cash', 'pos_sale', 'payment', 'customer'], true),
+            'warehouse' => in_array($action, ['inventario', 'reportes', 'receipt', 'transfer', 'receive_transfer'], true),
             default => false,
         };
         abort_unless($allowed, 403);
@@ -37,26 +40,43 @@ class BusinessController extends Controller
     public function index(Request $request, string $slug, string $section = 'resumen'): Response
     {
         abort_unless(in_array($section, self::SECTIONS, true), 404);
+        abort_if($section === 'reportes' && ! config('business.retail_only'), 404);
         $this->allowed($request, $section);
         $tenant = $request->attributes->get('tenant');
         $id = (int) $tenant->id;
         $warehouseIds = app(WarehouseAccess::class)->ids($id);
-        $data = ['internalDocumentsOnly' => (bool) config('business.internal_documents_only')];
+        $data = ['internalDocumentsOnly' => (bool) config('business.internal_documents_only') && ! config('business.demo_receipts')];
+        if ($request->attributes->get('membership')->role === 'owner') {
+            $data['backupStatus'] = app(DesktopBackupStatus::class)->read();
+        }
+        if (config('business.retail_only')) {
+            $data['retailSettings'] = json_decode($tenant->settings, true) ?: [];
+        }
         $pages = [];
         if (in_array($section, ['inventario', 'compras', 'pos'], true)) {
-            $data['products'] = DB::table('products')->where('tenant_id', $id)->where('archived', false)->orderBy('name')->limit(500)->get(['id', 'name', 'sku', 'barcode', 'price_minor', 'minimum_stock', 'category']);
+            $unitColumns = config('business.retail_only') ? ['measure_unit', 'measure_scale', 'presentation'] : [];
+            $data['products'] = DB::table('products')->where('tenant_id', $id)->where('archived', false)->orderBy('name')->limit(500)->get(['id', 'name', 'sku', 'barcode', 'price_minor', 'minimum_stock', 'category', ...$unitColumns]);
             if ($section === 'pos') {
                 app(ScheduledPrices::class)->decorate($id, $data['products'], 'pos');
                 $data['stock'] = DB::table('stock_positions')->where('tenant_id', $id)->when($warehouseIds !== null, fn ($q) => $q->whereIn('warehouse_id', $warehouseIds))->get();
             }
+            if (config('business.retail_only')) {
+                $data['expiredStock'] = DB::table('stock_batches')->where('tenant_id', $id)->when($warehouseIds !== null, fn ($q) => $q->whereIn('warehouse_id', $warehouseIds))->where('expires_on', '<', now('America/Lima')->toDateString())->groupBy('warehouse_id', 'product_id')->selectRaw('warehouse_id,product_id,sum(quantity-blocked) AS quantity')->get();
+            }
         }
         if ($section === 'inventario') {
-            $filters = $request->validate(['warehouse' => 'nullable|integer|min:1', 'stock' => 'nullable|in:restock']);
+            $filters = $request->validate(['warehouse' => 'nullable|integer|min:1', 'stock' => 'nullable|in:restock', 'view' => 'nullable|in:existencias,almacenes,recepciones,traslados,kardex,lotes']);
+            $data['inventoryView'] = $filters['view'] ?? 'existencias';
             $warehouse = isset($filters['warehouse']) ? (int) $filters['warehouse'] : null;
             if ($warehouse !== null) {
                 app(WarehouseAccess::class)->check($id, $warehouse);
             }
             $available = 'stock_positions.physical - stock_positions.reserved - stock_positions.blocked - stock_positions.offline';
+            $availabilityBindings = [];
+            if (config('business.retail_only')) {
+                $available .= ' - coalesce((SELECT sum(b.quantity-b.blocked) FROM stock_batches b WHERE b.tenant_id=stock_positions.tenant_id AND b.warehouse_id=stock_positions.warehouse_id AND b.product_id=stock_positions.product_id AND b.expires_on < ?::date),0)';
+                $availabilityBindings = [now('America/Lima')->toDateString()];
+            }
             $data['stockFilters'] = $filters;
             $stockPage = DB::table('stock_positions')
                 ->join('products', fn ($join) => $join->on('products.tenant_id', '=', 'stock_positions.tenant_id')->on('products.id', '=', 'stock_positions.product_id'))
@@ -64,9 +84,10 @@ class BusinessController extends Controller
                 ->where('stock_positions.tenant_id', $id)
                 ->when($warehouseIds !== null, fn ($q) => $q->whereIn('stock_positions.warehouse_id', $warehouseIds))
                 ->when($warehouse !== null, fn ($q) => $q->where('stock_positions.warehouse_id', $warehouse))
-                ->when(($filters['stock'] ?? null) === 'restock', fn ($q) => $q->where('products.archived', false)->whereRaw("($available) <= products.minimum_stock"))
+                ->when(($filters['stock'] ?? null) === 'restock', fn ($q) => $q->where('products.archived', false)->whereRaw("($available) <= products.minimum_stock", $availabilityBindings))
                 ->orderBy('products.name')->orderBy('stock_positions.product_id')->orderBy('stock_positions.warehouse_id')
-                ->paginate(25, ['stock_positions.*', 'products.name as product_name', 'products.sku', 'products.minimum_stock', 'warehouses.name as warehouse_name', DB::raw("($available) AS available")], 'stock_page')->withQueryString();
+                ->select(['stock_positions.*', 'products.name as product_name', 'products.sku', 'products.minimum_stock', 'warehouses.name as warehouse_name', ...(config('business.retail_only') ? ['products.measure_unit', 'products.measure_scale'] : [])])->selectRaw("($available) AS available", $availabilityBindings)
+                ->paginate(25, ['*'], 'stock_page')->withQueryString();
             $data['stock'] = $stockPage->getCollection();
             $data['stockLinks'] = $stockPage->linkCollection();
             $movementPage = DB::table('stock_movements')
@@ -74,10 +95,29 @@ class BusinessController extends Controller
                 ->where('stock_movements.tenant_id', $id)
                 ->when($warehouseIds !== null, fn ($q) => $q->whereIn('stock_movements.warehouse_id', $warehouseIds))
                 ->when($warehouse !== null, fn ($q) => $q->where('stock_movements.warehouse_id', $warehouse))
-                ->orderByDesc('stock_movements.id')->paginate(50, ['stock_movements.*', 'products.name as product_name'], 'movement_page')->withQueryString();
+                ->orderByDesc('stock_movements.id')->paginate(50, ['stock_movements.*', 'products.name as product_name', ...(config('business.retail_only') ? ['products.measure_unit', 'products.measure_scale'] : [])], 'movement_page')->withQueryString();
             $data['movements'] = $movementPage->getCollection();
-            $pages[] = ['label' => 'Movimientos', 'links' => $movementPage->linkCollection()];
+            $pages[] = ['label' => 'Movimientos', 'links' => $movementPage->appends(['view' => 'kardex'])->linkCollection()];
             $data['transfers'] = DB::table('transfers')->where('tenant_id', $id)->when($warehouseIds !== null, fn ($q) => $q->whereIn('source_id', $warehouseIds)->whereIn('destination_id', $warehouseIds))->whereRaw('received + damaged < quantity')->orderBy('id')->get();
+            $transferPage = DB::table('transfers')
+                ->join('products', fn ($join) => $join->on('products.tenant_id', '=', 'transfers.tenant_id')->on('products.id', '=', 'transfers.product_id'))
+                ->join('warehouses as origin', fn ($join) => $join->on('origin.tenant_id', '=', 'transfers.tenant_id')->on('origin.id', '=', 'transfers.source_id'))
+                ->join('warehouses as destination', fn ($join) => $join->on('destination.tenant_id', '=', 'transfers.tenant_id')->on('destination.id', '=', 'transfers.destination_id'))
+                ->where('transfers.tenant_id', $id)
+                ->when($warehouseIds !== null, fn ($q) => $q->whereIn('transfers.source_id', $warehouseIds)->whereIn('transfers.destination_id', $warehouseIds))
+                ->orderByDesc('transfers.id')->paginate(25, ['transfers.*', 'products.name as product_name', 'origin.name as source_name', 'destination.name as destination_name', ...(config('business.retail_only') ? ['products.measure_unit', 'products.measure_scale'] : [])], 'transfer_page')->withQueryString();
+            $data['transferHistory'] = $transferPage->getCollection();
+            $data['transferLinks'] = $transferPage->appends(['view' => 'traslados'])->linkCollection();
+            if (config('business.retail_only')) {
+                $batchPage = DB::table('stock_batches')->join('products', fn ($join) => $join->on('products.tenant_id', '=', 'stock_batches.tenant_id')->on('products.id', '=', 'stock_batches.product_id'))
+                    ->join('warehouses', fn ($join) => $join->on('warehouses.tenant_id', '=', 'stock_batches.tenant_id')->on('warehouses.id', '=', 'stock_batches.warehouse_id'))
+                    ->where('stock_batches.tenant_id', $id)->where('stock_batches.quantity', '>', 0)
+                    ->when($warehouseIds !== null, fn ($q) => $q->whereIn('stock_batches.warehouse_id', $warehouseIds))
+                    ->when($warehouse !== null, fn ($q) => $q->where('stock_batches.warehouse_id', $warehouse))
+                    ->orderByRaw('expires_on ASC NULLS LAST')->orderBy('stock_batches.id')->paginate(50, ['stock_batches.*', 'products.name as product_name', 'products.measure_unit', 'products.measure_scale', 'warehouses.name as warehouse_name'], 'batch_page')->withQueryString();
+                $data['batches'] = $batchPage->getCollection();
+                $data['batchLinks'] = $batchPage->appends(['view' => 'lotes'])->linkCollection();
+            }
         }
         if ($section === 'compras') {
             $data['suppliers'] = DB::table('suppliers')->where('tenant_id', $id)->orderBy('name')->get();
@@ -92,12 +132,15 @@ class BusinessController extends Controller
             $data = [...$data, ...$this->orderList($id, $warehouseIds, $request)];
         }
         if (in_array($section, ['pos', 'caja'], true)) {
-            $data['cashSessions'] = DB::table('cash_sessions')->where('tenant_id', $id)->where('user_id', $request->user()->id)->orderByDesc('id')->limit(30)->get()->map(function ($cash) use ($id) {
+            $data['cashSessions'] = DB::table('cash_sessions')->where('tenant_id', $id)->where('user_id', $request->user()->id)->when(config('desktop.installed'), fn ($query) => $query->where('terminal_number', app(RetailTerminal::class)->number()))->orderByDesc('id')->limit(30)->get()->map(function ($cash) use ($id) {
                 $cash->expected_minor = $cash->opening_minor + (int) DB::table('cash_entries')->where('tenant_id', $id)->where('cash_session_id', $cash->id)->sum('amount_minor');
 
                 return $cash;
             });
             $data['cashEntries'] = DB::table('cash_entries')->join('cash_sessions', 'cash_sessions.id', '=', 'cash_entries.cash_session_id')->where('cash_entries.tenant_id', $id)->where('cash_sessions.user_id', $request->user()->id)->orderByDesc('cash_entries.id')->limit(100)->get(['cash_entries.*']);
+            if (config('business.retail_only')) {
+                $data['cashByMethod'] = DB::table('payments')->join('cash_sessions', fn ($j) => $j->on('cash_sessions.tenant_id', '=', 'payments.tenant_id')->on('cash_sessions.id', '=', 'payments.cash_session_id'))->where('payments.tenant_id', $id)->where('cash_sessions.user_id', $request->user()->id)->where('payments.status', 'verified')->groupBy('payments.cash_session_id', 'payments.method')->orderByDesc('payments.cash_session_id')->selectRaw('payments.cash_session_id,payments.method,sum(payments.amount_minor) AS total_minor')->get();
+            }
         }
         if (in_array($section, ['pos', 'clientes'], true)) {
             $data['customers'] = DB::table('customers')->where('tenant_id', $id)->orderBy('name')->limit(500)->get();
@@ -150,6 +193,9 @@ class BusinessController extends Controller
             'delivery_status' => 'nullable|in:pending,preparing,ready,delivered',
             'payment_status' => 'nullable|in:unpaid,under_review,partial,paid,not_applicable',
         ]);
+        if (config('business.retail_only')) {
+            $filters['channel'] = 'pos';
+        }
         $paymentStatus = "CASE
             WHEN orders.status IN ('cancelled', 'expired') THEN 'not_applicable'
             WHEN coalesce(paid.paid_minor, 0) >= orders.total_minor - orders.returned_minor THEN 'paid'
@@ -258,7 +304,7 @@ class BusinessController extends Controller
     {
         return DB::table('orders')->join('sales', function ($join) {
             $join->on('sales.order_id', '=', 'orders.id')->on('sales.tenant_id', '=', 'orders.tenant_id');
-        })->where('orders.tenant_id', $tenant)->whereBetween('sales.confirmed_at', $period);
+        })->where('orders.tenant_id', $tenant)->when(config('business.retail_only'), fn ($q) => $q->where('orders.channel', 'pos'))->whereBetween('sales.confirmed_at', $period);
     }
 
     /** @return list<array{from: string, to: string, amount_minor: int}> */
@@ -293,13 +339,13 @@ class BusinessController extends Controller
             'purchase_document' => ['supplier_id' => 'required|integer', 'warehouse_id' => 'required|integer', 'reference' => 'required|string|max:120', 'additional_minor' => 'required|integer|min:0|max:999999999', 'discount_minor' => 'required|integer|min:0|max:999999999', 'lines' => 'required|array|min:1|max:100', 'lines.*.product_id' => 'required|integer|distinct', 'lines.*.quantity' => 'required|integer|min:1|max:1000000', 'lines.*.unit_cost_minor' => 'required|integer|min:0|max:999999999'],
             'reopen_cash' => ['cash_session_id' => 'required|integer', 'reason' => 'required|string|min:5|max:300'],
             'warehouse' => ['name' => 'required|string|max:120', 'branch' => 'required|string|max:120'],
-            'receipt' => ['warehouse_id' => 'required|integer', 'product_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000', 'unit_cost_minor' => 'required|integer|min:0|max:999999999', 'supplier' => 'required|string|max:160', 'reference' => 'required|string|max:120'],
+            'receipt' => ['warehouse_id' => 'required|integer', 'product_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000000', 'unit_cost_minor' => 'required|integer|min:0|max:999999999', 'supplier' => 'required|string|max:160', 'reference' => 'required|string|max:120', 'batch_code' => 'nullable|string|max:80', 'expires_on' => 'nullable|date_format:Y-m-d|after_or_equal:'.now('America/Lima')->toDateString()],
             'transfer' => ['source_id' => 'required|integer', 'destination_id' => 'required|integer', 'product_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000'],
             'receive_transfer' => ['transfer_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000', 'damaged' => 'nullable|integer|min:0|max:1000000'],
             'supplier' => ['name' => 'required|string|max:160', 'reference' => 'nullable|string|max:40', 'contact' => 'nullable|string|max:160'],
             'purchase' => ['supplier_id' => 'required|integer', 'warehouse_id' => 'required|integer', 'product_id' => 'required|integer', 'reference' => 'required|string|max:120', 'quantity' => 'required|integer|min:1|max:1000000', 'unit_cost_minor' => 'required|integer|min:0|max:999999999'],
             'purchase_confirm', 'purchase_close' => ['purchase_id' => 'required|integer'],
-            'purchase_receive' => ['purchase_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000'],
+            'purchase_receive' => ['purchase_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000000', 'batch_code' => 'nullable|string|max:80', 'expires_on' => 'nullable|date_format:Y-m-d|after_or_equal:'.now('America/Lima')->toDateString()],
             'purchase_reverse' => ['purchase_id' => 'required|integer', 'receipt_id' => 'required|integer', 'reason' => 'required|string|min:5|max:300'],
             'stock_adjust' => ['warehouse_id' => 'required|integer', 'product_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000', 'mode' => ['required', Rule::in(['block', 'unblock', 'damage'])], 'reason' => 'required|string|min:5|max:300'],
             'stock_count' => ['warehouse_id' => 'required|integer', 'product_id' => 'required|integer', 'expected_physical' => 'required|integer|min:0|max:1000000000', 'counted_physical' => 'required|integer|min:0|max:1000000000', 'reason' => 'required|string|min:5|max:300'],
@@ -310,20 +356,21 @@ class BusinessController extends Controller
             'open_cash' => ['warehouse_id' => 'required|integer', 'opening_minor' => 'required|integer|min:0|max:999999999'],
             'close_cash' => ['cash_session_id' => 'required|integer', 'counted_minor' => 'required|integer|min:0|max:999999999'],
             'cash_movement' => ['cash_session_id' => 'required|integer', 'amount_minor' => 'required|integer|not_in:0|min:-999999999|max:999999999', 'reason' => 'required|string|min:5|max:300'],
-            'pos_sale' => [...self::orderRules(), 'delivered_now' => 'sometimes|boolean|prohibited_unless:delivery_method,pickup'],
-            'payment' => ['order_id' => 'required|uuid', 'amount_minor' => 'required|integer|min:1|max:999999999', 'method' => ['required', Rule::in(['cash', 'yape', 'bcp'])], 'cash_session_id' => 'nullable|integer', 'reference' => 'nullable|string|max:120'],
+            'pos_sale' => [...self::orderRules(), 'cash_session_id' => 'required|integer', 'delivered_now' => 'sometimes|boolean|prohibited_unless:delivery_method,pickup'],
+            'payment' => ['order_id' => 'required|uuid', 'amount_minor' => 'required|integer|min:1|max:999999999', 'method' => ['required', Rule::in(PaymentMethods::all())], 'cash_session_id' => 'nullable|integer', 'reference' => 'nullable|string|max:120'],
             'verify_payment' => ['payment_id' => 'required|integer', 'accept' => 'required|boolean'],
             'confirm' => ['order_id' => 'required|uuid'],
             'cancel' => ['order_id' => 'required|uuid', 'reason' => 'required|string|min:5|max:300'],
             'delivery' => ['order_id' => 'required|uuid', 'status' => ['required', Rule::in(['preparing', 'ready', 'delivered'])]],
             'return' => ['line_id' => 'required|integer', 'quantity' => 'required|integer|min:1|max:1000000', 'condition' => ['required', Rule::in(['available', 'damaged'])], 'reason' => 'required|string|min:5|max:300'],
-            'refund' => ['order_id' => 'required|uuid', 'amount_minor' => 'required|integer|min:1|max:999999999', 'method' => ['required', Rule::in(['cash', 'yape', 'bcp'])], 'cash_session_id' => 'nullable|integer', 'reference' => 'required|string|min:5|max:120'],
+            'refund' => ['order_id' => 'required|uuid', 'amount_minor' => 'required|integer|min:1|max:999999999', 'method' => ['required', Rule::in(PaymentMethods::all())], 'cash_session_id' => 'nullable|integer', 'reference' => 'required|string|min:5|max:120'],
+            'retail_settings' => ['legal_name' => 'required|string|max:160', 'ruc' => 'nullable|digits:11', 'address' => 'nullable|string|max:300', 'phone' => 'nullable|string|max:30', 'receipt_footer' => 'nullable|string|max:300', 'retail_payment_methods' => 'required|array|min:1|max:7', 'retail_payment_methods.*' => ['required', Rule::in(PaymentMethods::all())]],
             'settings' => ['whatsapp' => ['nullable', 'regex:/^[1-9][0-9]{7,14}$/'], 'tagline' => 'nullable|string|max:300', 'yape_instructions' => 'nullable|string|max:500', 'bcp_instructions' => 'nullable|string|max:500', 'delivery_minor' => 'nullable|integer|min:0|max:999999999', 'theme' => ['required', Rule::in(['verde', 'azul', 'violeta'])], 'publication' => ['required', Rule::in(['draft', 'publish'])]],
             'restore_settings' => ['version_id' => 'required|integer'],
             default => abort(404),
         };
         $data = $request->validate($rules);
-        if (in_array($action, ['settings', 'restore_settings', 'refund', 'reopen_cash'], true)) {
+        if (in_array($action, ['settings', 'retail_settings', 'restore_settings', 'refund', 'reopen_cash'], true)) {
             abort_unless($request->session()->has('auth.password_confirmed_at') && time() - $request->session()->get('auth.password_confirmed_at') < 10800, 403, 'Confirma nuevamente tu contraseña en configuración de seguridad.');
         }
         $result = $commerce->run($tenant, $base['key'], $action, ['actor' => $request->user()->id, ...$data], function () use ($tenant, $action, $data, $commerce, $request) {
@@ -354,6 +401,7 @@ class BusinessController extends Controller
                 'return' => $commerce->returnItems($tenant, $data),
                 'refund' => $commerce->refund($tenant, $data),
                 'settings' => $this->settings($tenant, $data),
+                'retail_settings' => $this->retailSettings($tenant, $data),
                 'restore_settings' => $this->restoreSettings($tenant, $data['version_id'], $commerce),
             };
         });
@@ -379,12 +427,13 @@ class BusinessController extends Controller
             'cash_minor' => 'nullable|integer|min:0|max:999999999',
             'cash_received_minor' => 'nullable|integer|min:0|max:999999999',
             'payments' => 'sometimes|array|max:10',
-            'payments.*.method' => ['required', Rule::in(['yape', 'bcp'])],
+            'payments.*.method' => ['required', Rule::in(PaymentMethods::digital())],
+            'digital_verified' => 'sometimes|boolean',
             'payments.*.amount_minor' => 'required|integer|min:1|max:999999999',
             'payments.*.reference' => 'required|string|max:120',
             'items' => 'required|array|min:1|max:100',
             'items.*.product_id' => 'required|integer',
-            'items.*.quantity' => 'required|integer|min:1|max:10000',
+            'items.*.quantity' => 'required|integer|min:1|max:'.(config('business.retail_only') ? '1000000000' : '10000'),
             'document_type' => ['nullable', Rule::in(['ticket', 'boleta', 'factura'])],
             'document_series' => 'nullable|string|max:10',
             'customer_document_type' => ['nullable', Rule::in(['dni', 'ruc', 'ce', 'pasaporte', 'otro'])],
@@ -396,6 +445,18 @@ class BusinessController extends Controller
     /**
      * @param  array<string, mixed>  $data
      * @return array<string, mixed>
+     */
+    private function retailSettings(int $tenant, array $data): array
+    {
+        abort_unless(config('business.retail_only'), 404);
+        $settings = json_decode(DB::table('tenants')->where('id', $tenant)->lockForUpdate()->value('settings'), true) ?: [];
+        DB::table('tenants')->where('id', $tenant)->update(['name' => $data['legal_name'], 'settings' => json_encode([...$settings, ...$data], JSON_THROW_ON_ERROR)]);
+
+        return ['id' => $tenant];
+    }
+
+    /** @param array<string,mixed> $data
+     * @return array<string,mixed>
      */
     private function adjust(int $tenant, array $data, Commerce $commerce): array
     {
@@ -507,6 +568,11 @@ class BusinessController extends Controller
      */
     private function openCash(int $tenant, array $data, Request $request, Commerce $commerce): array
     {
+        $terminal = app(RetailTerminal::class)->number();
+        if ($terminal !== null) {
+            app(RetailTerminal::class)->available($tenant, (int) $data['warehouse_id'], $terminal);
+            $data['terminal_number'] = $terminal;
+        }
         app(WarehouseAccess::class)->check($tenant, (int) $data['warehouse_id']);
         if (DB::table('cash_sessions')->where('tenant_id', $tenant)->where('user_id', $request->user()->id)->whereNull('closed_at')->exists()) {
             $commerce->fail('Ya tienes una caja abierta.');
@@ -540,6 +606,9 @@ class BusinessController extends Controller
         abort_unless($cash !== null, 404);
         if ($cash->closed_at === null) {
             $commerce->fail('La caja ya está abierta.');
+        }
+        if (config('desktop.installed') && $cash->terminal_number !== null) {
+            app(RetailTerminal::class)->available($tenant, (int) $cash->warehouse_id, (int) $cash->terminal_number);
         }
         if (DB::table('cash_sessions')->where('tenant_id', $tenant)->where('user_id', $cash->user_id)->whereNull('closed_at')->exists()) {
             $commerce->fail('Ese usuario ya tiene otra caja abierta.');
@@ -636,6 +705,6 @@ class BusinessController extends Controller
         $order = $commerce->order($tenant->id, $orderId);
         unset($order->tracking_hash);
 
-        return Inertia::render('Order', ['tenant' => ['name' => $tenant->name, 'slug' => $slug], 'order' => $order, 'lines' => DB::table('order_lines')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->get(), 'payments' => DB::table('payments')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->get(['id', 'amount_minor', 'method', 'status', 'reference', 'created_at']), 'events' => DB::table('order_events')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->orderBy('created_at')->orderBy('id')->get(['id', 'kind', 'status', 'title', 'message', 'created_at']), 'paid' => $commerce->paid($tenant->id, $orderId), 'refunds' => DB::table('refunds')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->get(), 'managing' => true, 'role' => $request->attributes->get('membership')->role, 'cashSessions' => DB::table('cash_sessions')->where('tenant_id', $tenant->id)->where('user_id', $request->user()->id)->whereNull('closed_at')->get(), 'whatsapp' => null]);
+        return Inertia::render('Order', ['tenant' => ['name' => $tenant->name, 'slug' => $slug], 'receiptCompany' => array_intersect_key(json_decode($tenant->settings, true) ?: [], array_flip(['legal_name', 'ruc', 'address', 'phone', 'receipt_footer'])), 'order' => $order, 'lines' => DB::table('order_lines')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->get(), 'payments' => DB::table('payments')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->get(['id', 'amount_minor', 'method', 'status', 'reference', 'created_at']), 'events' => DB::table('order_events')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->orderBy('created_at')->orderBy('id')->get(['id', 'kind', 'status', 'title', 'message', 'created_at']), 'paid' => $commerce->paid($tenant->id, $orderId), 'refunds' => DB::table('refunds')->where('tenant_id', $tenant->id)->where('order_id', $orderId)->get(), 'managing' => true, 'role' => $request->attributes->get('membership')->role, 'cashSessions' => DB::table('cash_sessions')->where('tenant_id', $tenant->id)->where('user_id', $request->user()->id)->whereNull('closed_at')->get(), 'whatsapp' => null]);
     }
 }

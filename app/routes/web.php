@@ -7,12 +7,15 @@ use App\Http\Controllers\CatalogToolsController;
 use App\Http\Controllers\CheckoutController;
 use App\Http\Controllers\CustomerAccountController;
 use App\Http\Controllers\CustomerHubController;
+use App\Http\Controllers\DesktopDemoController;
+use App\Http\Controllers\DesktopInstallationController;
 use App\Http\Controllers\ExportController;
 use App\Http\Controllers\InvitationController;
 use App\Http\Controllers\MarketplaceController;
 use App\Http\Controllers\OfflineController;
 use App\Http\Controllers\PlatformController;
 use App\Http\Controllers\ProductMediaController;
+use App\Http\Controllers\RetailExportController;
 use App\Http\Controllers\StoreOnboardingController;
 use App\Http\Controllers\TeamController;
 use App\Http\Middleware\ResolveTenant;
@@ -23,6 +26,8 @@ use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
 
 Route::get('/', [MarketplaceController::class, 'index'])->name('home');
+Route::get('/escritorio/estado', DesktopDemoController::class)->name('desktop.status');
+Route::get('/escritorio/instalacion', DesktopInstallationController::class)->name('desktop.installation');
 Route::get('/instalacion', [PlatformController::class, 'setup'])->name('setup');
 Route::post('/instalacion', [PlatformController::class, 'initialize'])->middleware('throttle:5,1')->name('setup.initialize');
 Route::inertia('/invitacion', 'Invitation')->name('invitation');
@@ -85,6 +90,9 @@ Route::middleware(['auth', 'verified'])->group(function () {
 
             return $store;
         });
+        if ($stores->isEmpty()) {
+            return redirect('/mi-cuenta');
+        }
 
         return Inertia::render('Welcome', [
             'mode' => 'dashboard',
@@ -106,8 +114,8 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::post('/invitaciones/{id}/revocar', [InvitationController::class, 'revoke'])->whereUuid('id')->middleware(['password.confirm', 'throttle:20,1'])->name('invitations.revoke');
     Route::middleware(ResolveTenant::class)->group(function () {
         Route::get('/gestion/{slug}', [CatalogController::class, 'index'])->name('manage.catalog');
-        Route::get('/gestion/{slug}/buscar-productos', [BusinessSearchController::class, 'products'])->middleware('throttle:120,1')->name('manage.search.products');
-        Route::get('/gestion/{slug}/buscar-clientes', [BusinessSearchController::class, 'customers'])->middleware('throttle:60,1')->name('manage.search.customers');
+        Route::get('/gestion/{slug}/buscar-productos', [BusinessSearchController::class, 'products'])->middleware('throttle:product-search')->name('manage.search.products');
+        Route::get('/gestion/{slug}/buscar-clientes', [BusinessSearchController::class, 'customers'])->middleware('throttle:customer-search')->name('manage.search.customers');
         Route::get('/gestion/{slug}/configurar', [StoreOnboardingController::class, 'show'])->name('manage.onboarding');
         Route::post('/gestion/{slug}/configurar', [StoreOnboardingController::class, 'store'])->name('manage.onboarding.store');
         Route::get('/gestion/{slug}/marca/{versionId}', [StoreOnboardingController::class, 'previewLogo'])->whereNumber('versionId')->name('manage.onboarding.logo');
@@ -121,12 +129,13 @@ Route::middleware(['auth', 'verified'])->group(function () {
         Route::post('/gestion/{slug}/importar', [CatalogToolsController::class, 'preview'])->name('manage.import.preview');
         Route::post('/gestion/{slug}/importar/confirmar', [CatalogToolsController::class, 'commit'])->name('manage.import.commit');
         Route::get('/gestion/{slug}/exportar/{scope}', ExportController::class)->name('manage.export');
+        Route::get('/gestion/{slug}/excel/{scope}', RetailExportController::class)->middleware('throttle:retail-excel')->name('manage.excel');
         Route::delete('/gestion/{slug}/equipo/{memberId}', [TeamController::class, 'remove'])->whereNumber('memberId')->middleware('password.confirm')->name('manage.team.remove');
         Route::patch('/gestion/{slug}/equipo/{memberId}/almacenes', [TeamController::class, 'scope'])->whereNumber('memberId')->middleware('password.confirm')->name('manage.team.scope');
         Route::get('/gestion/{slug}/vista-previa/{versionId}', [CatalogController::class, 'index'])->whereNumber('versionId')->name('manage.preview');
         Route::get('/gestion/{slug}/operacion/configuracion', [BusinessController::class, 'index'])->defaults('section', 'configuracion')->middleware('password.confirm')->name('manage.configuration');
         Route::get('/gestion/{slug}/operacion/{section?}', [BusinessController::class, 'index'])->name('manage.business');
-        Route::post('/gestion/{slug}/operacion', [BusinessController::class, 'mutate'])->middleware('throttle:90,1')->name('manage.mutate');
+        Route::post('/gestion/{slug}/operacion', [BusinessController::class, 'mutate'])->middleware('throttle:business-operations')->name('manage.mutate');
         Route::get('/gestion/{slug}/pedido/{orderId}', [BusinessController::class, 'detail'])->whereUuid('orderId')->name('manage.order');
         Route::get('/gestion/{slug}/offline', [OfflineController::class, 'index'])->name('manage.offline');
         Route::post('/gestion/{slug}/offline/asignar', [OfflineController::class, 'grant'])->name('manage.offline.grant');

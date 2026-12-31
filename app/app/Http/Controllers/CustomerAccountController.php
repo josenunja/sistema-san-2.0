@@ -20,7 +20,7 @@ class CustomerAccountController extends Controller
         $tenant = $request->attributes->get('tenant');
         $request->session()->put('login_store', $tenant->slug);
         $customer = $request->user() ? DB::table('customers')->where('tenant_id', $tenant->id)->where('user_id', $request->user()->id)->first() : null;
-        $orders = $customer && $request->user()->hasVerifiedEmail() ? DB::table('orders')->where('tenant_id', $tenant->id)->where('customer_id', $customer->id)->orderByDesc('created_at')->paginate(20, ['id', 'total_minor', 'status', 'created_at']) : null;
+        $orders = $customer && $request->user()->hasVerifiedEmail() ? DB::table('orders')->where('tenant_id', $tenant->id)->where('customer_id', $customer->id)->orderByDesc('created_at')->orderByDesc('id')->paginate(20, ['id', 'total_minor', 'status', 'created_at'])->withQueryString() : null;
 
         return Inertia::render('CustomerAccount', ['tenant' => ['name' => $tenant->name, 'slug' => $tenant->slug], 'customer' => $customer, 'orders' => $orders, 'verified' => $request->user()?->hasVerifiedEmail() ?? false]);
     }

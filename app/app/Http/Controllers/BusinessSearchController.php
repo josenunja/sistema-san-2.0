@@ -22,8 +22,19 @@ class BusinessSearchController extends Controller
     public function products(Request $request): JsonResponse
     {
         $tenant = (int) $request->attributes->get('tenant')->id;
-        $term = mb_substr(trim((string) $request->query('q')), 0, 100);
-        $products = DB::table('products')->where('tenant_id', $tenant)->where('archived', false)->where(fn ($q) => $q->where('name', 'ilike', '%'.$term.'%')->orWhere('sku', 'ilike', '%'.$term.'%')->orWhere('barcode', $term))->orderBy('name')->limit(30)->get(['id', 'name', 'sku', 'barcode', 'price_minor', 'category']);
+        $data = $request->validate(['q' => 'sometimes|nullable|string|max:100', 'code' => 'sometimes|required|string|max:64']);
+        $term = trim($data['q'] ?? '');
+        $code = $data['code'] ?? null;
+        $query = DB::table('products')->where('tenant_id', $tenant)->where('archived', false);
+        if ($code !== null) {
+            // Un escaneo nunca debe elegir una coincidencia parcial por nombre o SKU.
+            $query->where(fn ($q) => $q->where('barcode', $code)->orWhere('sku', $code))
+                ->orderByRaw('CASE WHEN barcode = ? THEN 0 ELSE 1 END', [$code])->limit(1);
+        } else {
+            $query->where(fn ($q) => $q->where('name', 'ilike', '%'.$term.'%')->orWhere('sku', 'ilike', '%'.$term.'%')->orWhere('barcode', $term))->orderBy('name')->limit(30);
+        }
+        $units = config('business.retail_only') ? ['measure_unit', 'measure_scale', 'presentation'] : [];
+        $products = $query->get(['id', 'name', 'sku', 'barcode', 'price_minor', 'category', ...$units]);
         app(ScheduledPrices::class)->decorate($tenant, $products, 'pos');
 
         return response()->json($products);

@@ -6,20 +6,30 @@ const root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
 }).trim();
 const files = execFileSync(
     'git',
-    ['-C', root, 'ls-files', '--full-name', '-z'],
+    [
+        '-C',
+        root,
+        'ls-files',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+        '--full-name',
+        '-z',
+    ],
     {
         encoding: 'utf8',
     },
 )
     .split('\0')
-    .filter(Boolean);
+    .filter((file) => file && fs.existsSync(path.join(root, file)));
 const findings = [];
 for (const file of files) {
     if (
-        /(^|\/)(\.runtime|copias|node_modules|vendor|secrets)(\/|$)|(^|\/)\.env(?:\.[^/]+)?$|\.(?:ssbk|dump|pfx|p12|pem|key)$/.test(
+        /(^|\/)(\.runtime|copias|node_modules|vendor|secrets)(\/|$)|\.(?:ssbk|dump|pfx|p12|pem|key)$/.test(
             file,
-        ) &&
-        !file.endsWith('/.env.example')
+        ) ||
+        (/(^|\/)\.env(?:\.[^/]+)?$/.test(file) &&
+            path.posix.basename(file) !== '.env.example')
     ) {
         findings.push(file + ': archivo privado o generado');
         continue;

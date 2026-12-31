@@ -35,26 +35,45 @@ $iniContent=[regex]::Replace($iniContent,'(?m)^(curl.cainfo|openssl.cafile)=.*$'
 $iniContent=[regex]::Replace($iniContent,'(?m)^opcache.enable(?:_cli)?=.*$','')
 $iniContent+="`nopcache.enable=0`nopcache.enable_cli=0`n"
 [IO.File]::WriteAllText($ini,$iniContent,[Text.UTF8Encoding]::new($false))
-Invoke-SasChecked $php @('-r','exit(extension_loaded("pdo_pgsql") && extension_loaded("sodium") && extension_loaded("gd") ? 0 : 1);')
+Invoke-SasChecked $php @('-r','exit(extension_loaded(''pdo_pgsql'') && extension_loaded(''sodium'') && extension_loaded(''gd'') ? 0 : 1);')
 if(!(Test-Path -LiteralPath (Join-Path $data 'PG_VERSION'))) {
     if(Get-NetTCPConnection -LocalPort $PuertoPostgres -State Listen -ErrorAction SilentlyContinue) { throw 'El puerto PostgreSQL está ocupado; elija otro para esta instalación.' }
     Invoke-SasChecked (Join-Path $pg 'initdb.exe') @('-D',$data,'-U','sas_owner',('--pwfile='+$ownerFile),'--auth-host=scram-sha-256','--auth-local=scram-sha-256','-E','UTF8','--locale=C')
     Add-Content -LiteralPath (Join-Path $data 'postgresql.conf') -Value ("`nport = $PuertoPostgres`nlisten_addresses = '127.0.0.1'`n") -Encoding ASCII
 }
 & (Join-Path $pg 'pg_ctl.exe') status -D $data | Out-Null
-if($LASTEXITCODE -ne 0) { Invoke-SasChecked (Join-Path $pg 'pg_ctl.exe') @('-D',$data,'-l',(Join-Path $runtime 'postgres.log'),'-w','start') }
+if($LASTEXITCODE -ne 0) {
+    # PostgreSQL must not inherit a redirected installer pipeline and keep it open.
+    # WaitForExit waits for pg_ctl only; Start-Process -Wait would include the server tree.
+    $startup=Start-Process -FilePath (Join-Path $pg 'pg_ctl.exe') -ArgumentList @('-D',('"'+$data+'"'),'-l',('"'+(Join-Path $runtime 'postgres.log')+'"'),'-w','start') -WindowStyle Hidden -RedirectStandardOutput (Join-Path $runtime 'postgres-start-out.log') -RedirectStandardError (Join-Path $runtime 'postgres-start-error.log') -PassThru
+    if(!$startup.WaitForExit(60000)) { throw 'El inicio de PostgreSQL no terminó en un minuto. Revise los registros de esta instalación.' }
+    # Windows PowerShell may expose a null ExitCode after Start-Process/WaitForExit.
+    # Verify the cluster directory itself instead of treating that null as a failure.
+    & (Join-Path $pg 'pg_ctl.exe') status -D $data | Out-Null
+    if($LASTEXITCODE -ne 0) { throw 'PostgreSQL no pudo iniciar. Revise postgres-start-error.log de esta instalación.' }
+}
 $template['APP_ENV']=if($Pruebas){'testing'}else{'native'}
 $template['APP_KEY']='base64:'+(New-SasSecret)
 $template['APP_DEBUG']='false'
 $template['APP_URL']='http://localhost:'+$PuertoWeb; $template['APP_PORT']=[string]$PuertoWeb
 $template['DB_CONNECTION']='pgsql'; $template['DB_HOST']='127.0.0.1'; $template['DB_PORT']=[string]$PuertoPostgres
 $template['DB_DATABASE']=$BaseDatos; $template['DB_USERNAME']='sas_runtime'; $template['DB_PASSWORD']=[IO.File]::ReadAllText($runtimeFile).Trim()
-$template['MAIL_MAILER']='log'; $template['BUSINESS_MODE']='platform'
+$template['MAIL_MAILER']='log'
 $template['SESSION_COOKIE']='negocio_'+[guid]::NewGuid().ToString('N')+'_session'
 $ownerPassword=[IO.File]::ReadAllText($ownerFile).Trim()
 $previousPg=$env:PGPASSWORD
 try {
     $env:PGPASSWORD=$ownerPassword
+    # A fresh cluster must have the restricted role before migrations that grant table access.
+    # It has no password until platform:runtime assigns its separate secret after migration.
+    $prepareRuntime=@'
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='sas_runtime') THEN
+  CREATE ROLE sas_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+ END IF;
+END $$;
+'@
+    Invoke-SasChecked (Join-Path $pg 'psql.exe') @('-h','127.0.0.1','-p',[string]$PuertoPostgres,'-U','sas_owner','-d','postgres','-v','ON_ERROR_STOP=1','-c',$prepareRuntime)
     $exists=& (Join-Path $pg 'psql.exe') -h 127.0.0.1 -p $PuertoPostgres -U sas_owner -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$BaseDatos'"
     if($LASTEXITCODE -ne 0) { throw 'No se puede consultar el clúster de esta instalación.' }
     if(($exists -join '').Trim() -ne '1') { Invoke-SasChecked (Join-Path $pg 'createdb.exe') @('-h','127.0.0.1','-p',[string]$PuertoPostgres,'-U','sas_owner','-O','sas_owner',$BaseDatos) }

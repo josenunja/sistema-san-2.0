@@ -41,6 +41,28 @@ class CatalogOperationsTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_inventory_pagination_preserves_the_transfer_and_kardex_views(): void
+    {
+        $source = DB::table('warehouses')->insertGetId(['tenant_id' => $this->tenant, 'name' => 'Depósito', 'branch' => 'Test']);
+        $destination = DB::table('warehouses')->insertGetId(['tenant_id' => $this->tenant, 'name' => 'Tienda', 'branch' => 'Test']);
+        for ($index = 0; $index < 26; $index++) {
+            DB::table('transfers')->insert(['tenant_id' => $this->tenant, 'source_id' => $source, 'destination_id' => $destination, 'product_id' => $this->product, 'quantity' => 1]);
+        }
+        for ($index = 0; $index < 51; $index++) {
+            DB::table('stock_movements')->insert(['tenant_id' => $this->tenant, 'warehouse_id' => $source, 'product_id' => $this->product, 'quantity' => 1, 'kind' => 'receipt', 'reason' => 'Prueba de paginación']);
+        }
+        $this->get('/gestion/catalog-tools-test/operacion/inventario?view=traslados')
+            ->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->where('data.inventoryView', 'traslados')->has('data.transferHistory', 25)
+            ->where('data.transferLinks.2.url', fn ($url) => str_contains($url, 'view=traslados') && str_contains($url, 'transfer_page=2')));
+        $this->get('/gestion/catalog-tools-test/operacion/inventario?view=traslados&transfer_page=2')
+            ->assertOk()->assertInertia(fn (Assert $page) => $page->where('data.inventoryView', 'traslados')->has('data.transferHistory', 1));
+        $this->get('/gestion/catalog-tools-test/operacion/inventario?view=kardex')
+            ->assertOk()->assertInertia(fn (Assert $page) => $page->where('data.inventoryView', 'kardex')
+            ->where('data.pages.0.links.2.url', fn ($url) => str_contains($url, 'view=kardex') && str_contains($url, 'movement_page=2')));
+        $this->getJson('/gestion/catalog-tools-test/operacion/inventario?view=desconocida')->assertUnprocessable();
+    }
+
     public function test_new_product_returns_to_first_management_page_and_is_visible_with_a_large_catalog(): void
     {
         for ($index = 0; $index < 40; $index++) {
@@ -71,6 +93,33 @@ class CatalogOperationsTest extends TestCase
         $this->get('/gestion/catalog-tools-test')->assertOk();
         $this->getJson('/gestion/catalog-tools-test/buscar-productos?q=Product')->assertOk();
         $this->assertSame(url('/gestion/catalog-tools-test'), session()->previousUrl());
+    }
+
+    public function test_scanning_uses_an_exact_code_before_fuzzy_matches_and_sku_collisions(): void
+    {
+        $code = '000012340099';
+        DB::table('products')->where('id', $this->product)->update(['barcode' => $code, 'name' => 'ZZZ escaneado', 'price_minor' => 1250]);
+        DB::table('products')->insert(['tenant_id' => $this->tenant, 'sku' => $code, 'name' => 'AAA SKU coincidente', 'price_minor' => 9900]);
+        foreach (range(1, 35) as $index) {
+            DB::table('products')->insert(['tenant_id' => $this->tenant, 'sku' => 'MATCH-'.$index, 'name' => 'AAA '.$code.' '.$index, 'price_minor' => 100]);
+        }
+        $this->getJson('/gestion/catalog-tools-test/buscar-productos?code='.$code)->assertOk()
+            ->assertJsonCount(1)->assertJsonPath('0.id', $this->product)->assertJsonPath('0.price_minor', 1250)->assertJsonPath('0.barcode', $code);
+        $this->getJson('/gestion/catalog-tools-test/buscar-productos?code=00001234')->assertOk()->assertExactJson([]);
+        $this->getJson('/gestion/catalog-tools-test/buscar-productos?code=SKU')->assertOk()->assertJsonPath('0.id', $this->product);
+        $this->getJson('/gestion/catalog-tools-test/buscar-productos?q=AAA')->assertOk()->assertJsonCount(30);
+    }
+
+    public function test_scanning_rejects_archived_foreign_and_invalid_codes(): void
+    {
+        $foreign = DB::table('tenants')->insertGetId(['name' => 'Foreign scan', 'slug' => 'foreign-scan']);
+        DB::select("select set_config('app.tenant_id', ?, true)", [(string) $foreign]);
+        DB::table('products')->insert(['tenant_id' => $foreign, 'sku' => 'FOREIGN', 'barcode' => '1234567890123', 'name' => 'Ajeno', 'price_minor' => 9900]);
+        DB::select("select set_config('app.tenant_id', ?, true)", [(string) $this->tenant]);
+        $this->getJson('/gestion/catalog-tools-test/buscar-productos?code=1234567890123')->assertOk()->assertExactJson([]);
+        DB::table('products')->where('id', $this->product)->update(['archived' => true]);
+        $this->getJson('/gestion/catalog-tools-test/buscar-productos?code=SKU')->assertOk()->assertExactJson([]);
+        $this->getJson('/gestion/catalog-tools-test/buscar-productos?code='.str_repeat('1', 65))->assertUnprocessable();
     }
 
     public function test_csv_preview_is_read_only_then_confirm_is_exact_and_repeatable(): void

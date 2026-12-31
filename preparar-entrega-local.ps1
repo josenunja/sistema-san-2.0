@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Identificador,
     [ValidateSet('general','fashion','bakery','mechanic','grocery','hardware','restaurant','services','footwear','accessories','mixed','other')][string]$Rubro='general',
     [ValidateRange(1024,65535)][int]$Puerto=8000,
+    [ValidateSet('platform','single')][string]$Modo='platform',
     [Parameter(Mandatory)][string]$Destino,
     [switch]$Comprimir
 )
@@ -11,7 +12,7 @@ $rootPath=[IO.Path]::GetFullPath($PSScriptRoot)
 foreach($required in @('.runtime/php/php.exe','.runtime/php/cacert.pem','.runtime/pg18/pgsql/bin/pg_ctl.exe','app/vendor/autoload.php','app/public/build/manifest.json','licenses/POSTGRESQL.txt')) {
     if(!(Test-Path -LiteralPath (Join-Path $rootPath $required))) { throw ('Falta un componente de entrega: '+$required) }
 }
-& (Join-Path $rootPath 'preparar-copia.ps1') -Nombre $Nombre -Identificador $Identificador -Rubro $Rubro -Puerto $Puerto -Destino $Destino
+& (Join-Path $rootPath 'preparar-copia.ps1') -Nombre $Nombre -Identificador $Identificador -Rubro $Rubro -Puerto $Puerto -Modo $Modo -Destino $Destino
 $target=[IO.Path]::GetFullPath($Destino)
 function Copy-SasComponent([string]$From,[string]$To) {
     & robocopy $From $To /E /XJ /NFL /NDL /NJH /NJS /NP /XF '*.log' '*.pdb' '*.key' '*.pem' 'auth.json' | Out-Null
@@ -34,10 +35,13 @@ $manifest=@(Get-ChildItem -LiteralPath (Join-Path $target '.runtime') -Recurse -
     [ordered]@{path=$_.FullName.Substring($target.Length+1).Replace('\','/'); sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}
 })
 [IO.File]::WriteAllText((Join-Path $target 'COMPONENTES_LOCALES.json'),($manifest | ConvertTo-Json -Depth 3),[Text.UTF8Encoding]::new($false))
+$modeDescription=if($Modo -eq 'single'){'Modo de una empresa por instalación.'}else{'Modo plataforma: la cuenta administradora crea empresas e invita a sus propietarios.'}
 $guide=@"
 # $Nombre — entrega local
 
 Windows x64. Incluye PHP, PostgreSQL, dependencias de aplicación y recursos compilados; no necesita Node ni Docker para el uso local.
+
+$modeDescription
 
 1. Copie toda esta carpeta a un disco local del cliente. No ejecute desde dentro del ZIP.
 2. Abra PowerShell en esta carpeta: .\armar-entorno-portatil.ps1

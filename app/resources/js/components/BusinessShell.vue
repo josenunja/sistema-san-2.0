@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { Link } from '@inertiajs/vue3';
+import { Link, usePage } from '@inertiajs/vue3';
 import {
     Activity,
     ArrowUpRight,
@@ -31,6 +31,8 @@ const props = defineProps<{
     section?: string;
 }>();
 const open = ref(false);
+const desktopDemo = computed(() => usePage().props.desktopDemo === true);
+const retailOnly = computed(() => usePage().props.retailOnly === true);
 const items = [
     { key: 'resumen', label: 'Resumen', roles: ['owner'], icon: BarChart3 },
     {
@@ -88,14 +90,39 @@ const items = [
         roles: ['owner'],
         icon: Settings2,
     },
+    {
+        key: 'reportes',
+        label: 'Reportes y Excel',
+        roles: ['owner', 'cashier', 'warehouse'],
+        icon: BarChart3,
+    },
     { key: 'auditoria', label: 'Actividad', roles: ['owner'], icon: Activity },
 ];
 const allowed = computed(() =>
-    items.filter((item) => item.roles.includes(props.role || 'owner')),
+    items.filter(
+        (item) =>
+            item.roles.includes(props.role || 'owner') &&
+            (!retailOnly.value || item.key !== 'offline') &&
+            (retailOnly.value || item.key !== 'reportes'),
+    ),
 );
-const current = computed(
-    () =>
+function label(key: string, value: string) {
+    if (!retailOnly.value) return value;
+    return (
+        (
+            {
+                catalogo: 'Productos',
+                pedidos: 'Ventas realizadas',
+                configuracion: 'Empresa y usuarios',
+            } as Record<string, string>
+        )[key] || value
+    );
+}
+const current = computed(() =>
+    label(
+        props.section || '',
         items.find((item) => item.key === props.section)?.label || 'Mi negocio',
+    ),
 );
 const roleLabel = computed(() =>
     props.role === 'cashier'
@@ -118,7 +145,10 @@ function lockOffline() {
 }
 </script>
 <template>
-    <div class="sas-app business-layout">
+    <div
+        class="sas-app business-layout"
+        :class="{ 'desktop-workspace': desktopDemo }"
+    >
         <a href="#business-content" class="skip-link">Saltar al contenido</a>
         <aside class="business-sidebar print:hidden">
             <div class="sidebar-brand-row">
@@ -166,7 +196,9 @@ function lockOffline() {
                         ><component
                             :is="item.icon"
                             :size="18"
-                            :stroke-width="1.7" /><span>{{ item.label }}</span
+                            :stroke-width="1.7" /><span>{{
+                            label(item.key, item.label)
+                        }}</span
                         ><span
                             v-if="section === item.key"
                             class="nav-active-dot"
@@ -182,7 +214,7 @@ function lockOffline() {
                     </p>
                 </div>
                 <div class="sidebar-bottom">
-                    <Link :href="`/tienda/${tenant.slug}`"
+                    <Link v-if="!retailOnly" :href="`/tienda/${tenant.slug}`"
                         ><Store :size="17" /> Ver mi tienda
                         <ArrowUpRight :size="14" /></Link
                     ><Link href="/settings/security"
@@ -205,12 +237,19 @@ function lockOffline() {
                     }}</strong>
                 </div>
                 <div class="business-profile">
+                    <span v-if="desktopDemo" class="desktop-demo-badge"
+                        >ESCRITORIO · DEMOSTRACIÓN</span
+                    >
                     <span class="role-badge"><span></span>{{ roleLabel }}</span
                     ><span class="profile-initial">{{
                         tenant.name.slice(0, 1).toUpperCase()
                     }}</span>
                 </div>
             </header>
+            <div v-if="desktopDemo" class="desktop-demo-strip">
+                Datos ficticios · Almacén → traslado → tienda → cobro · Empresa
+                real separada
+            </div>
             <main id="business-content" class="business-content"><slot /></main>
             <footer class="business-footer print:hidden">
                 SAS SAN <span>Un lugar para hacer crecer tu negocio.</span>

@@ -1,10 +1,17 @@
 <script setup lang="ts">
-import { computed, reactive, ref } from 'vue';
+import { computed, reactive, ref, watch, nextTick } from 'vue';
 import { Head, Link, router, usePage } from '@inertiajs/vue3';
 import BusinessShell from '@/components/BusinessShell.vue';
 import BusinessOrders from '@/components/BusinessOrders.vue';
 import BusinessPagination from '@/components/BusinessPagination.vue';
 import ProductSearch from '@/components/ProductSearch.vue';
+import InventoryWorkspace from '@/components/InventoryWorkspace.vue';
+import RetailConfiguration from '@/components/RetailConfiguration.vue';
+import RetailReports from '@/components/RetailReports.vue';
+import RetailCashSummary from '@/components/RetailCashSummary.vue';
+import RetailPayments, {
+    type RetailPayment,
+} from '@/components/RetailPayments.vue';
 import OperationalOptions from '@/components/OperationalOptions.vue';
 import BusinessAdministration from '@/components/BusinessAdministration.vue';
 import PurchaseDocumentForm from '@/components/PurchaseDocumentForm.vue';
@@ -13,6 +20,14 @@ import InvitationList, {
     type Invitation,
 } from '@/components/InvitationList.vue';
 import { money, minor, state, localDate } from '@/lib/commerce';
+import { useRetailSync } from '@/composables/useRetailSync';
+import {
+    baseQuantity,
+    quantity,
+    lineAmount,
+    measureScale,
+    paymentMethods,
+} from '@/lib/units';
 import type {
     OrderFilters,
     OrderListItem,
@@ -28,6 +43,9 @@ type Product = {
     sku: string;
     barcode?: string;
     price_minor: number;
+    measure_unit?: string;
+    measure_scale?: number;
+    presentation?: string;
 };
 type Field = {
     name: string;
@@ -45,6 +63,14 @@ const props = defineProps<{
     data: Record<string, unknown>;
 }>();
 const page = usePage();
+const retailOnly = computed(() => page.props.retailOnly === true);
+const retailPayments = ref<RetailPayment[]>([]);
+const enabledPayments = computed(
+    () =>
+        ((props.data.retailSettings as Record<string, unknown> | undefined)
+            ?.retail_payment_methods ||
+            paymentMethods.map(([key]) => key)) as string[],
+);
 const invitation = reactive({ email: '', role: 'cashier' });
 const invitations = computed(
     () => (props.data.invitations || []) as Invitation[],
@@ -67,8 +93,22 @@ const auditRows = computed(
     () => (props.data.audit as { data: Row[] } | undefined)?.data || [],
 );
 const busy = ref(false);
+const desktopInstalled = computed(() => page.props.desktopInstalled === true);
+const backupStatus = computed(
+    () =>
+        props.data.backupStatus as {
+            result: string;
+            message: string;
+            time: string;
+        } | null,
+);
+const { connected, lastUpdated } = useRetailSync(
+    () => desktopInstalled.value,
+    () => busy.value,
+);
 const errors = ref<Record<string, string>>({});
 const active = ref('');
+const inventoryTab = ref(String(props.data.inventoryView || 'existencias'));
 const draft = reactive<Record<string, string>>({});
 const key = ref(crypto.randomUUID());
 const extraProducts = ref<Product[]>([]);
@@ -78,12 +118,77 @@ const products = computed(() => [
         (p) => !extraProducts.value.some((e) => e.id === p.id),
     ),
 ]);
+function rowMeasure(row: Row) {
+    const product = products.value.find((p) => p.id === Number(row.product_id));
+    return {
+        measure_unit: String(row.measure_unit || product?.measure_unit || 'un'),
+        measure_scale: Number(row.measure_scale || product?.measure_scale || 1),
+    };
+}
 function foundProduct(product: Product) {
     extraProducts.value = [
         product,
         ...extraProducts.value.filter((p) => p.id !== product.id),
     ];
     picker.value = String(product.id);
+}
+const pendingScans = ref(0);
+const weighingProduct = ref<Product | null>(null);
+const weighingQuantity = ref('');
+function pushCartUnits(product: Product, amount: number): boolean {
+    try {
+        const line = cart.value.find((item) => item.product_id === product.id);
+        const newQuantity = (line?.quantity || 0) + amount;
+        if (newQuantity > 1000000000)
+            throw new Error('La cantidad supera el límite por producto.');
+        const total =
+            subtotal.value -
+            lineAmount(product.price_minor, line?.quantity || 0, product) +
+            lineAmount(product.price_minor, newQuantity, product);
+        if (total > 999999999)
+            throw new Error('El importe supera el límite por venta.');
+        if (line) line.quantity = newQuantity;
+        else cart.value.push({ product_id: product.id, quantity: amount });
+        return true;
+    } catch (error) {
+        errors.value = { operation: (error as Error).message };
+        return false;
+    }
+}
+function scannedProduct(product: Product) {
+    foundProduct(product);
+    if (measureScale(product) > 1) {
+        if (weighingProduct.value) {
+            errors.value = {
+                operation:
+                    'Termina de ingresar el peso del producto anterior antes de escanear otro.',
+            };
+            return;
+        }
+        weighingProduct.value = product;
+        weighingQuantity.value = '';
+        void nextTick(() =>
+            document.getElementById('weighted-amount')?.focus(),
+        );
+        return;
+    }
+    pushCartUnits(product, 1);
+}
+function addWeight() {
+    if (!weighingProduct.value) return;
+    try {
+        const amount = baseQuantity(
+            weighingQuantity.value,
+            weighingProduct.value,
+        );
+        if (amount <= 0)
+            throw new Error('La cantidad debe ser mayor que cero.');
+        if (!pushCartUnits(weighingProduct.value, amount)) return;
+        weighingProduct.value = null;
+        weighingQuantity.value = '';
+    } catch (error) {
+        errors.value = { operation: (error as Error).message };
+    }
 }
 const customerTerm = ref('');
 const extraCustomers = ref<Row[]>([]);
@@ -140,7 +245,7 @@ const field = (
 const warehouse = () => field('warehouse_id', 'Almacén', 'select', wh.value);
 const product = () =>
     field('product_id', 'Producto / variante', 'select', productOptions.value);
-const quantity = () => field('quantity', 'Unidades', 'number');
+const quantityField = () => field('quantity', 'Unidades', 'number');
 const reason = () => field('reason', 'Motivo', 'textarea');
 const actions = computed<Action[]>(() => {
     const list: Record<string, Action[]> = {
@@ -176,7 +281,7 @@ const actions = computed<Action[]>(() => {
                     warehouse(),
                     product(),
                     field('reference', 'Referencia documental'),
-                    quantity(),
+                    quantityField(),
                     field(
                         'unit_cost_minor',
                         'Costo unitario gerencial S/',
@@ -194,7 +299,7 @@ const actions = computed<Action[]>(() => {
                 label: 'Recepción parcial',
                 fields: [
                     field('purchase_id', 'Número de compra', 'number'),
-                    quantity(),
+                    quantityField(),
                 ],
             },
             {
@@ -239,7 +344,7 @@ const actions = computed<Action[]>(() => {
                 fields: [
                     warehouse(),
                     product(),
-                    quantity(),
+                    quantityField(),
                     field('unit_cost_minor', 'Costo unitario S/', 'amount'),
                     field('supplier', 'Proveedor'),
                     field('reference', 'Documento o referencia'),
@@ -252,7 +357,7 @@ const actions = computed<Action[]>(() => {
                     field('source_id', 'Origen', 'select', wh.value),
                     field('destination_id', 'Destino', 'select', wh.value),
                     product(),
-                    quantity(),
+                    quantityField(),
                 ],
             },
             {
@@ -268,7 +373,7 @@ const actions = computed<Action[]>(() => {
                             `#${t.id} · ${Number(t.quantity) - Number(t.received) - Number(t.damaged)} por recibir`,
                         ]),
                     ),
-                    quantity(),
+                    quantityField(),
                     field(
                         'damaged',
                         'De las recibidas, unidades dañadas (bloqueadas)',
@@ -284,7 +389,7 @@ const actions = computed<Action[]>(() => {
                 fields: [
                     warehouse(),
                     product(),
-                    quantity(),
+                    quantityField(),
                     field('mode', 'Operación', 'select', [
                         ['block', 'Bloquear'],
                         ['unblock', 'Desbloquear'],
@@ -612,9 +717,80 @@ const actions = computed<Action[]>(() => {
             ].includes(a.action),
     );
 });
-const selected = computed(() =>
-    actions.value.find((a) => a.action === active.value),
-);
+const selected = computed(() => {
+    const action = actions.value.find((a) => a.action === active.value);
+    if (
+        action &&
+        retailOnly.value &&
+        ['receipt', 'purchase_receive'].includes(action.action)
+    )
+        return {
+            ...action,
+            fields: [
+                ...action.fields,
+                field(
+                    'batch_code',
+                    'Lote del proveedor',
+                    'text',
+                    undefined,
+                    true,
+                ),
+                field(
+                    'expires_on',
+                    'Fecha de vencimiento',
+                    'date',
+                    undefined,
+                    true,
+                ),
+            ],
+        };
+    return action;
+});
+const visibleActions = computed(() => {
+    if (retailOnly.value && props.section === 'configuracion') return [];
+    if (props.section !== 'inventario') return actions.value;
+    const byTab: Record<string, string[]> = {
+        existencias: ['stock_count', 'stock_adjust'],
+        almacenes: ['warehouse'],
+        recepciones: ['receipt'],
+        traslados: ['transfer', 'receive_transfer'],
+        kardex: [],
+    };
+    return actions.value.filter((action) =>
+        byTab[inventoryTab.value]?.includes(action.action),
+    );
+});
+watch(inventoryTab, () => {
+    active.value = '';
+});
+const draftMeasure = computed(() => {
+    const related =
+        active.value === 'receive_transfer'
+            ? rows('transfers').find(
+                  (row) => String(row.id) === draft.transfer_id,
+              )
+            : active.value.startsWith('purchase_')
+              ? rows('purchases').find(
+                    (row) => String(row.id) === draft.purchase_id,
+                )
+              : undefined;
+    return (
+        products.value.find(
+            (product) =>
+                String(product.id) ===
+                (draft.product_id || String(related?.product_id || '')),
+        ) || {
+            measure_unit: String(related?.measure_unit || 'un'),
+            measure_scale: Number(related?.measure_scale || 1),
+        }
+    );
+});
+const quantityFields = [
+    'quantity',
+    'damaged',
+    'expected_physical',
+    'counted_physical',
+];
 function open(action: Action) {
     active.value = action.action;
     errors.value = {};
@@ -635,6 +811,13 @@ function open(action: Action) {
     }
 }
 function send(action: string, data: Record<string, unknown>) {
+    if (desktopInstalled.value && !connected.value) {
+        errors.value = {
+            operation:
+                'Sin conexión al servidor central. Se conserva la operación; espera la reconexión antes de cobrar o registrar movimientos.',
+        };
+        return;
+    }
     busy.value = true;
     errors.value = {};
     router.post(
@@ -650,17 +833,23 @@ function send(action: string, data: Record<string, unknown>) {
                 active.value = '';
                 if (action === 'pos_sale') {
                     cart.value = [];
-                    sale.cash = '';
+                    sale.cash = retailOnly.value ? '0' : '';
                     sale.delivered_now = true;
                     sale.received = '';
                     sale.digital = '';
                     sale.reference = '';
                     sale.digital_confirmed = false;
                     sale.customer_id = '';
-                    sale.customer_name = '';
-                    sale.phone = '';
+                    sale.customer_name = retailOnly.value
+                        ? 'Cliente general'
+                        : '';
+                    sale.phone = retailOnly.value ? '-' : '';
+                    retailPayments.value = [];
                     sale.coupon = '';
-                    sale.document_type = 'ticket';
+                    sale.document_type =
+                        retailOnly.value && page.props.demoReceipts
+                            ? 'boleta'
+                            : 'ticket';
                     sale.customer_document_type = 'dni';
                     sale.customer_document_number = '';
                     sale.customer_legal_name = '';
@@ -676,6 +865,10 @@ function submit() {
     try {
         for (const f of selected.value.fields) {
             const value = draft[f.name];
+            if (quantityFields.includes(f.name) && !(f.optional && !value)) {
+                data[f.name] = baseQuantity(value, draftMeasure.value);
+                continue;
+            }
             data[f.name] =
                 f.optional && !value
                     ? null
@@ -702,39 +895,96 @@ const sale = reactive({
     warehouse_id: '',
     cash_session_id: '',
     customer_id: '',
-    customer_name: '',
-    phone: '',
-    cash: '',
+    customer_name: retailOnly.value ? 'Cliente general' : '',
+    phone: retailOnly.value ? '-' : '',
+    cash: retailOnly.value ? '0' : '',
     received: '',
     digital_method: 'yape',
     digital: '',
     reference: '',
     digital_confirmed: false,
     coupon: '',
-    document_type: 'ticket',
+    document_type:
+        retailOnly.value && page.props.demoReceipts ? 'boleta' : 'ticket',
     customer_document_type: 'dni',
     customer_document_number: '',
     customer_legal_name: '',
 });
+watch(
+    () => sale.cash_session_id,
+    (id) => {
+        const cash = sessions.value.find(
+            (session) => String(session.id) === String(id),
+        );
+        if (cash) sale.warehouse_id = String(cash.warehouse_id);
+    },
+);
+function availableStock(productId: number) {
+    const positions = (props.data.stock || []) as Row[];
+    const position = positions.find(
+        (row) =>
+            Number(row.product_id) === productId &&
+            String(row.warehouse_id) === String(sale.warehouse_id),
+    );
+    if (!sale.warehouse_id) return '—';
+    const expired = ((props.data.expiredStock || []) as Row[]).find(
+        (row) =>
+            Number(row.product_id) === productId &&
+            String(row.warehouse_id) === String(sale.warehouse_id),
+    );
+    const available = position
+        ? Number(position.physical) -
+          Number(position.reserved) -
+          Number(position.blocked) -
+          Number(position.offline) -
+          Number(expired?.quantity || 0)
+        : 0;
+    return quantity(
+        available,
+        products.value.find((product) => product.id === productId),
+    );
+}
 function add() {
     const p = products.value.find((p) => p.id === Number(picker.value));
-    if (!p || units.value < 1) return;
-    const old = cart.value.find((l) => l.product_id === p.id);
-    if (old) old.quantity += units.value;
-    else cart.value.push({ product_id: p.id, quantity: units.value });
+    if (!p) return;
+    let amount;
+    try {
+        amount = baseQuantity(units.value, p);
+    } catch (error) {
+        errors.value = { operation: (error as Error).message };
+        return;
+    }
+    if (amount <= 0) return;
+    pushCartUnits(p, amount);
 }
 const subtotal = computed(() =>
     cart.value.reduce(
         (a, l) =>
             a +
-            (products.value.find((p) => p.id === l.product_id)?.price_minor ||
-                0) *
+            lineAmount(
+                products.value.find((p) => p.id === l.product_id)
+                    ?.price_minor || 0,
                 l.quantity,
+                products.value.find((p) => p.id === l.product_id),
+            ),
         0,
     ),
 );
+const changePreview = computed(() => {
+    try {
+        return (
+            minor(sale.received || sale.cash || '0') - minor(sale.cash || '0')
+        );
+    } catch {
+        return null;
+    }
+});
 function sell() {
-    if (sale.digital && !sale.digital_confirmed) {
+    if (busy.value || pendingScans.value > 0 || weighingProduct.value) return;
+    if (
+        (sale.digital || retailPayments.value.length) &&
+        !sale.digital_confirmed
+    ) {
         errors.value = {
             operation: 'Confirma que verificaste el pago digital en tu cuenta.',
         };
@@ -783,15 +1033,22 @@ function sell() {
             items: cart.value,
             cash_minor: minor(sale.cash || '0'),
             cash_received_minor: minor(sale.received || sale.cash || '0'),
-            payments: sale.digital
-                ? [
-                      {
-                          method: sale.digital_method,
-                          amount_minor: minor(sale.digital),
-                          reference: sale.reference,
-                      },
-                  ]
-                : [],
+            digital_verified: sale.digital_confirmed,
+            payments: retailOnly.value
+                ? retailPayments.value.map((payment) => ({
+                      method: payment.method,
+                      amount_minor: minor(payment.amount),
+                      reference: payment.reference,
+                  }))
+                : sale.digital
+                  ? [
+                        {
+                            method: sale.digital_method,
+                            amount_minor: minor(sale.digital),
+                            reference: sale.reference,
+                        },
+                    ]
+                  : [],
             coupon: sale.coupon || null,
             document_type: sale.document_type,
             customer_document_type:
@@ -836,6 +1093,7 @@ const titles: Record<string, string> = {
     promociones: 'Promociones',
     configuracion: 'La identidad de tu tienda',
     auditoria: 'Historial de actividad',
+    reportes: 'Reportes y Excel',
 };
 </script>
 
@@ -845,16 +1103,67 @@ const titles: Record<string, string> = {
         :role="role"
         :section="section"
     >
+        <p
+            v-if="desktopInstalled"
+            role="status"
+            class="mb-4 rounded-lg border p-3"
+            :class="
+                connected
+                    ? 'border-teal-200 bg-teal-50'
+                    : 'border-red-300 bg-red-50'
+            "
+            data-test="central-sync"
+        >
+            {{
+                connected
+                    ? 'Conectado al servidor central · Ventas, inventario y almacén compartidos'
+                    : 'Sin conexión al servidor central · Cobros y movimientos pausados'
+            }}
+            <span v-if="lastUpdated"> · Actualizado {{ lastUpdated }}</span>
+        </p>
+        <p
+            v-if="desktopInstalled && role === 'owner' && backupStatus"
+            role="status"
+            class="mb-4 rounded-lg border p-3"
+            :class="
+                backupStatus.result === 'success'
+                    ? 'border-teal-200 bg-teal-50'
+                    : 'border-amber-300 bg-amber-50'
+            "
+            data-test="backup-status"
+        >
+            Respaldo: {{ backupStatus.message }}
+            <span v-if="backupStatus.time">
+                ·
+                {{ new Date(backupStatus.time).toLocaleString('es-PE') }}</span
+            >
+        </p>
         <BusinessAdministration
-            v-if="section === 'configuracion'"
+            v-if="section === 'configuracion' && !retailOnly"
             :tenant="tenant"
             :warehouses="warehouses"
             :data="data"
         />
-        <ProductSearch
-            v-if="['pos', 'inventario', 'compras'].includes(section)"
+        <RetailConfiguration
+            v-if="section === 'configuracion' && retailOnly"
+            :tenant="tenant"
+            :settings="(data.settings || {}) as Record<string, unknown>"
+        />
+        <RetailReports
+            v-if="section === 'reportes' && retailOnly"
             :slug="tenant.slug"
+            :role="role"
+            :warehouses="warehouses"
+        />
+        <ProductSearch
+            v-if="['inventario', 'compras'].includes(section)"
+            :key="section"
+            :slug="tenant.slug"
+            :scan-to-cart="section === 'pos'"
+            :disabled="busy"
             @selected="foundProduct"
+            @scanned="scannedProduct"
+            @pending="pendingScans = $event"
         />
         <OperationalOptions :tenant="tenant" :data="data" :section="section" />
         <template v-if="section !== 'resumen'">
@@ -884,9 +1193,19 @@ const titles: Record<string, string> = {
         >
             <p v-for="(error, name) in errors" :key="name">{{ error }}</p>
         </div>
-        <div v-if="actions.length" class="my-7 flex flex-wrap gap-3">
+        <InventoryWorkspace
+            v-if="section === 'inventario'"
+            v-model="inventoryTab"
+            :warehouses="warehouses"
+            :transfers="rows('transferHistory')"
+            :products="products"
+            :batches="rows('batches')"
+            :batch-links="(data.batchLinks || []) as PageLink[]"
+            :links="(data.transferLinks || []) as PageLink[]"
+        />
+        <div v-if="visibleActions.length" class="my-7 flex flex-wrap gap-3">
             <button
-                v-for="a in actions"
+                v-for="a in visibleActions"
                 :key="a.action"
                 class="rounded-xl border bg-white px-4 py-2.5 text-sm font-medium hover:border-emerald-600"
                 @click="open(a)"
@@ -902,11 +1221,29 @@ const titles: Record<string, string> = {
             <h2 class="text-xl font-semibold md:col-span-2">
                 {{ selected.label }}
             </h2>
+            <div
+                v-if="selected.fields.some((f) => f.name === 'product_id')"
+                class="md:col-span-2"
+            >
+                <ProductSearch
+                    :slug="tenant.slug"
+                    @selected="
+                        (product) => {
+                            foundProduct(product);
+                            draft.product_id = String(product.id);
+                        }
+                    "
+                />
+            </div>
             <label
                 v-for="f in selected.fields"
                 :key="f.name"
                 class="grid gap-2 text-sm font-medium"
-                >{{ f.label
+                >{{
+                    quantityFields.includes(f.name) &&
+                    measureScale(draftMeasure) > 1
+                        ? f.label + ' (' + draftMeasure.measure_unit + ')'
+                        : f.label
                 }}<select
                     v-if="f.options"
                     v-model="draft[f.name]"
@@ -929,12 +1266,14 @@ const titles: Record<string, string> = {
                     v-else
                     v-model="draft[f.name]"
                     :type="
-                        ['amount', 'signedamount'].includes(f.type || '')
+                        ['amount', 'signedamount'].includes(f.type || '') ||
+                        quantityFields.includes(f.name)
                             ? 'text'
                             : f.type
                     "
                     :inputmode="
-                        ['amount', 'signedamount'].includes(f.type || '')
+                        ['amount', 'signedamount'].includes(f.type || '') ||
+                        quantityFields.includes(f.name)
                             ? 'decimal'
                             : undefined
                     "
@@ -978,9 +1317,47 @@ const titles: Record<string, string> = {
         />
 
         <template v-if="section === 'pos'"
-            ><div class="grid gap-6 xl:grid-cols-2">
-                <section class="rounded-2xl border bg-white p-6">
-                    <h2 class="mb-5 text-lg font-semibold">Armar venta</h2>
+            ><div class="pos-workspace grid min-w-0 gap-6 xl:grid-cols-2">
+                <section class="min-w-0 rounded-2xl border bg-white p-6">
+                    <h2 class="mb-5 text-lg font-semibold">
+                        Productos y escaneo
+                    </h2>
+                    <ProductSearch
+                        :slug="tenant.slug"
+                        :scan-to-cart="true"
+                        :disabled="busy || !!weighingProduct"
+                        @selected="foundProduct"
+                        @scanned="scannedProduct"
+                        @pending="pendingScans = $event"
+                    />
+                    <div
+                        v-if="weighingProduct"
+                        class="retail-weight"
+                        role="group"
+                        aria-label="Ingresar peso o cantidad fraccionada"
+                    >
+                        <h3>
+                            {{ weighingProduct.name }} ·
+                            {{ money(weighingProduct.price_minor) }} /
+                            {{ weighingProduct.measure_unit }}
+                        </h3>
+                        <label for="weighted-amount"
+                            >Cantidad en
+                            {{ weighingProduct.measure_unit }}</label
+                        >
+                        <input
+                            id="weighted-amount"
+                            v-model="weighingQuantity"
+                            inputmode="decimal"
+                            placeholder="Ej. 2.350"
+                            @keydown.enter.prevent="addWeight"
+                        />
+                        <button type="button" @click="addWeight">
+                            Agregar cantidad a la venta</button
+                        ><button type="button" @click="weighingProduct = null">
+                            Cancelar peso
+                        </button>
+                    </div>
                     <div class="flex gap-3">
                         <select
                             v-model="picker"
@@ -1000,8 +1377,25 @@ const titles: Record<string, string> = {
                             v-model.number="units"
                             aria-label="Cantidad"
                             type="number"
-                            min="1"
-                            max="10000"
+                            :min="
+                                measureScale(
+                                    products.find(
+                                        (p) => p.id === Number(picker),
+                                    ),
+                                ) > 1
+                                    ? 0.001
+                                    : 1
+                            "
+                            :step="
+                                measureScale(
+                                    products.find(
+                                        (p) => p.id === Number(picker),
+                                    ),
+                                ) > 1
+                                    ? 0.001
+                                    : 1
+                            "
+                            max="1000000"
                             class="w-20 rounded-xl border p-3"
                         /><button
                             class="rounded-xl bg-emerald-800 px-4 text-white"
@@ -1010,41 +1404,143 @@ const titles: Record<string, string> = {
                             Añadir
                         </button>
                     </div>
-                    <ul class="mt-6 divide-y">
-                        <li
-                            v-for="(l, i) in cart"
-                            :key="l.product_id"
-                            class="flex justify-between gap-3 py-4"
+                    <p class="mt-5 text-sm text-slate-600">
+                        Selecciona tu caja para ver el stock disponible en su
+                        tienda.
+                    </p>
+                    <div class="overflow-auto">
+                        <table
+                            class="pos-products"
+                            aria-label="Productos disponibles"
                         >
-                            <span
-                                >{{ l.quantity }} ×
-                                {{
-                                    products.find((p) => p.id === l.product_id)
-                                        ?.name
-                                }}</span
-                            ><button
-                                class="text-sm text-red-700"
-                                @click="cart.splice(i, 1)"
-                            >
-                                Quitar
-                            </button>
-                        </li>
-                    </ul>
-                    <p class="mt-5 text-2xl font-semibold">
-                        Subtotal {{ money(subtotal) }}
-                    </p>
-                    <p class="mt-2 text-sm text-slate-500">
-                        Los cupones se recalculan al confirmar.
-                    </p>
+                            <thead>
+                                <tr>
+                                    <th>Producto / código</th>
+                                    <th>Precio</th>
+                                    <th>Disponible</th>
+                                    <th>Añadir</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr
+                                    v-for="product in products.slice(0, 50)"
+                                    :key="product.id"
+                                >
+                                    <td>
+                                        <strong>{{ product.name }}</strong
+                                        ><small
+                                            >{{ product.sku }} ·
+                                            {{
+                                                product.barcode || 'Sin código'
+                                            }}</small
+                                        >
+                                    </td>
+                                    <td>{{ money(product.price_minor) }}</td>
+                                    <td>{{ availableStock(product.id) }}</td>
+                                    <td>
+                                        <button
+                                            type="button"
+                                            :disabled="busy"
+                                            :aria-label="`Añadir una unidad de ${product.name}`"
+                                            @click="scannedProduct(product)"
+                                        >
+                                            + 1
+                                        </button>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
                 </section>
                 <form
-                    class="grid gap-4 rounded-2xl border bg-white p-6"
+                    class="grid min-w-0 gap-4 rounded-2xl border bg-white p-6"
                     @submit.prevent="sell"
                 >
                     <h2 class="text-lg font-semibold">
                         Cobrar o registrar crédito
                     </h2>
-
+                    <ul
+                        aria-label="Productos de la venta"
+                        class="mt-6 divide-y"
+                    >
+                        <li
+                            v-for="(line, index) in cart"
+                            :key="line.product_id"
+                            class="flex justify-between gap-3 py-4"
+                        >
+                            <span
+                                >{{
+                                    quantity(
+                                        line.quantity,
+                                        products.find(
+                                            (p) => p.id === line.product_id,
+                                        ),
+                                    )
+                                }}{{
+                                    measureScale(
+                                        products.find(
+                                            (p) => p.id === line.product_id,
+                                        ),
+                                    ) > 1
+                                        ? ' ' +
+                                          products.find(
+                                              (p) => p.id === line.product_id,
+                                          )?.measure_unit
+                                        : ''
+                                }}
+                                ×
+                                {{
+                                    products.find(
+                                        (p) => p.id === line.product_id,
+                                    )?.name
+                                }}
+                                <small class="block text-slate-600"
+                                    >{{
+                                        money(
+                                            products.find(
+                                                (p) => p.id === line.product_id,
+                                            )?.price_minor || 0,
+                                        )
+                                    }}
+                                    por
+                                    {{
+                                        products.find(
+                                            (p) => p.id === line.product_id,
+                                        )?.measure_unit || 'unidad'
+                                    }}</small
+                                >
+                            </span>
+                            <span class="font-semibold">{{
+                                money(
+                                    lineAmount(
+                                        products.find(
+                                            (p) => p.id === line.product_id,
+                                        )?.price_minor || 0,
+                                        line.quantity,
+                                        products.find(
+                                            (p) => p.id === line.product_id,
+                                        ),
+                                    ),
+                                )
+                            }}</span>
+                            <button
+                                type="button"
+                                class="text-sm text-red-700"
+                                @click="cart.splice(index, 1)"
+                            >
+                                Quitar
+                            </button>
+                        </li>
+                    </ul>
+                    <p class="pos-sale-total mt-5 text-2xl font-semibold">
+                        Subtotal {{ money(subtotal) }}
+                    </p>
+                    <p class="mt-2 text-sm text-slate-500">
+                        Los cupones se recalculan al confirmar.
+                    </p>
+                    <p v-if="page.props.demoReceipts" class="retail-notice">
+                        COMPROBANTE DE DEMOSTRACIÓN · SIN VALIDEZ FISCAL
+                    </p>
                     <!-- Comprobante Fiscal (Boleta / Factura / Nota de venta) -->
                     <div
                         v-if="!data.internalDocumentsOnly"
@@ -1227,6 +1723,7 @@ const titles: Record<string, string> = {
                     <label class="grid gap-2 text-sm"
                         >Almacén<select
                             v-model="sale.warehouse_id"
+                            :disabled="!!sale.cash_session_id"
                             required
                             class="rounded-xl border p-3"
                         >
@@ -1314,8 +1811,28 @@ const titles: Record<string, string> = {
                             placeholder="Igual al aplicado si se deja vacío"
                             class="rounded-xl border p-3"
                     /></label>
+                    <p
+                        v-if="changePreview !== null"
+                        class="rounded-xl bg-emerald-50 p-3 text-sm font-semibold text-emerald-900"
+                        aria-live="polite"
+                    >
+                        {{
+                            changePreview >= 0
+                                ? 'Vuelto estimado'
+                                : 'Falta efectivo'
+                        }}
+                        {{ money(Math.abs(changePreview)) }}
+                    </p>
+                    <RetailPayments
+                        v-if="retailOnly"
+                        v-model="retailPayments"
+                        v-model:verified="sale.digital_confirmed"
+                        :subtotal="subtotal"
+                        :cash="sale.cash"
+                        :enabled="enabledPayments"
+                    />
                     <fieldset
-                        v-if="role === 'owner'"
+                        v-if="role === 'owner' && !retailOnly"
                         class="grid gap-3 rounded-xl border p-4"
                     >
                         <legend class="px-2 font-medium">
@@ -1366,7 +1883,12 @@ const titles: Record<string, string> = {
                         </select>
                     </label>
                     <button
-                        :disabled="busy || !cart.length"
+                        :disabled="
+                            busy ||
+                            pendingScans > 0 ||
+                            !!weighingProduct ||
+                            !cart.length
+                        "
                         class="rounded-xl bg-emerald-800 p-4 font-semibold text-white disabled:opacity-50"
                     >
                         Confirmar venta</button
@@ -1392,7 +1914,9 @@ const titles: Record<string, string> = {
             :filters="orderFilters"
         />
 
-        <template v-if="section === 'inventario'">
+        <template
+            v-if="section === 'inventario' && inventoryTab === 'existencias'"
+        >
             <h2 class="mb-2 text-lg font-semibold">Existencias por almacén</h2>
             <p class="mb-4 text-sm text-slate-600">
                 Por reponer reúne los productos activos registrados en cada
@@ -1470,10 +1994,25 @@ const titles: Record<string, string> = {
                                 >
                             </td>
                             <td class="p-4">{{ s.warehouse_name }}</td>
-                            <td class="p-4">{{ s.physical }}</td>
-                            <td class="p-4">{{ s.reserved }}</td>
-                            <td class="p-4">{{ s.blocked }}</td>
-                            <td class="p-4 font-semibold">{{ s.available }}</td>
+                            <td class="p-4">
+                                {{
+                                    quantity(Number(s.physical), rowMeasure(s))
+                                }}
+                            </td>
+                            <td class="p-4">
+                                {{
+                                    quantity(Number(s.reserved), rowMeasure(s))
+                                }}
+                            </td>
+                            <td class="p-4">
+                                {{ quantity(Number(s.blocked), rowMeasure(s)) }}
+                            </td>
+                            <td class="p-4 font-semibold">
+                                {{
+                                    quantity(Number(s.available), rowMeasure(s))
+                                }}
+                                {{ rowMeasure(s)?.measure_unit }}
+                            </td>
                             <td class="p-4">
                                 <span
                                     v-if="Number(s.available) === 0"
@@ -1494,7 +2033,13 @@ const titles: Record<string, string> = {
                                 <small
                                     v-if="Number(s.minimum_stock) > 0"
                                     class="mt-1 block text-slate-600"
-                                    >Mínimo {{ s.minimum_stock }}</small
+                                    >Mínimo
+                                    {{
+                                        quantity(
+                                            Number(s.minimum_stock),
+                                            rowMeasure(s),
+                                        )
+                                    }}</small
                                 >
                             </td>
                         </tr>
@@ -1509,6 +2054,8 @@ const titles: Record<string, string> = {
                 </p>
             </div>
             <BusinessPagination label="existencias" :links="stockLinks" />
+        </template>
+        <template v-if="section === 'inventario' && inventoryTab === 'kardex'">
             <h2 class="mt-9 mb-4 text-lg font-semibold">Últimos movimientos</h2>
             <div class="divide-y rounded-2xl border bg-white">
                 <div
@@ -1519,7 +2066,12 @@ const titles: Record<string, string> = {
                     <span>{{ localDate(String(m.created_at)) }}</span
                     ><strong>{{ state(m.kind) }}</strong
                     ><span
-                        >{{ m.product_name }} · {{ m.quantity }} unidades</span
+                        >{{ m.product_name }} ·
+                        {{ quantity(Number(m.quantity), rowMeasure(m)) }}
+                        {{
+                            products.find((p) => p.id === Number(m.product_id))
+                                ?.measure_unit || 'un'
+                        }}</span
                     ><span class="text-slate-500">{{ m.reason }}</span>
                 </div>
             </div></template
@@ -1531,6 +2083,7 @@ const titles: Record<string, string> = {
                 :products="products"
                 :warehouses="warehouses"
                 :suppliers="rows('suppliers')"
+                @selected="foundProduct"
             />
             <p class="mb-5 text-sm text-slate-600">
                 Cada borrador corresponde a una variante. El costo unitario
@@ -1589,6 +2142,10 @@ const titles: Record<string, string> = {
                 }}
             </div>
         </template>
+        <RetailCashSummary
+            v-if="section === 'caja' && retailOnly"
+            :rows="rows('cashByMethod')"
+        />
         <template v-if="section === 'caja'"
             ><div class="grid gap-4 md:grid-cols-2">
                 <article
@@ -1708,7 +2265,7 @@ const titles: Record<string, string> = {
             </div></template
         >
         <template v-if="section === 'configuracion'"
-            ><div class="rounded-2xl border bg-white p-7">
+            ><div v-if="!retailOnly" class="rounded-2xl border bg-white p-7">
                 <h2 class="text-xl font-semibold">Tu tienda pública</h2>
                 <p class="mt-3 text-slate-500">
                     Abre el diseñador para cambiar tu logo, datos y estilo
@@ -1733,7 +2290,10 @@ const titles: Record<string, string> = {
                 SUNAT: sin proveedor contratado. Los tickets son documentos
                 internos. No se emitirán comprobantes electrónicos reales.
             </div>
-            <section class="mt-7 rounded-2xl border bg-white p-6">
+            <section
+                v-if="!retailOnly"
+                class="mt-7 rounded-2xl border bg-white p-6"
+            >
                 <h2 class="text-xl font-semibold">Versiones de mi tienda</h2>
                 <article
                     v-for="v in rows('versions')"
@@ -1844,7 +2404,12 @@ const titles: Record<string, string> = {
             </div></template
         >
         <nav
-            v-for="history in historyPages"
+            v-for="history in historyPages.filter(
+                (history) =>
+                    section !== 'inventario' ||
+                    (inventoryTab === 'kardex' &&
+                        history.label === 'Movimientos'),
+            )"
             :key="history.label"
             :aria-label="`Paginación de ${history.label}`"
             class="mt-8 flex flex-wrap items-center gap-3"

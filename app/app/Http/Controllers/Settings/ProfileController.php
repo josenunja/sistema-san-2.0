@@ -71,7 +71,8 @@ class ProfileController extends Controller
             }
             throw $exception;
         }
-        Auth::logout();
+        // La cuenta ya no existe: no rotar remember_token guardando el modelo eliminado.
+        Auth::logoutCurrentDevice();
 
         $request->session()->invalidate();
         $request->session()->regenerateToken();

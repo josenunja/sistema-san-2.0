@@ -58,6 +58,10 @@ class HandleInertiaRequests extends Middleware
             ...parent::share($request),
             'name' => config('app.name'),
             'environment' => app()->environment(),
+            'desktopDemo' => (bool) (config('desktop.demo') || config('desktop.installation_demo')) && app()->environment('testing'),
+            'retailOnly' => (bool) config('business.retail_only'),
+            'desktopInstalled' => (bool) config('desktop.installed'),
+            'demoReceipts' => (bool) config('business.demo_receipts'),
             'singleBusiness' => (bool) config('business.single'),
             'platformAccess' => function () use ($request) {
                 $user = $request->user();

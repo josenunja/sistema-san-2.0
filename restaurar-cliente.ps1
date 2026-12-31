@@ -35,7 +35,7 @@ try {
     } finally { $archive.Dispose() }
     $payload=Join-Path $work 'payload'
     [IO.Compression.ZipFile]::ExtractToDirectory($zip,$payload)
-    $manifest=Get-Content -LiteralPath (Join-Path $payload 'manifest.json') -Raw | ConvertFrom-Json
+    $manifest=Get-Content -LiteralPath (Join-Path $payload 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if($manifest.version -ne 2) { throw 'Use un respaldo de cliente versión 2; conserve las herramientas anteriores para respaldos antiguos.' }
     $expected=@{}
     foreach($entry in $manifest.files) {

@@ -39,6 +39,9 @@ class LoginResponse implements LoginContract, TwoFactorLoginResponse
             return redirect('/tienda/'.$slug.'/cuenta');
         }
         $members = DB::table('memberships')->join('tenants', 'tenants.id', '=', 'memberships.tenant_id')->where('memberships.user_id', $request->user()->id)->where('tenants.active', true)->get(['tenants.slug', 'memberships.role']);
+        if ($members->isEmpty()) {
+            return redirect('/mi-cuenta');
+        }
         if ($members->count() === 1) {
             if (! $request->user()->meetsMfaRequirement()) {
                 return redirect('/settings/security');

@@ -24,7 +24,10 @@ class Purchasing
                 abort_unless(DB::table($table)->where('tenant_id', $tenant)->where('id', $data[$key])->exists(), 404);
             }
 
-            return ['id' => DB::table('purchases')->insertGetId(['tenant_id' => $tenant, ...$data])];
+            $unit = app(ProductUnits::class)->metadata($tenant, (int) $data['product_id']);
+            $retail = config('business.retail_only') ? [...$unit, 'total_cost_minor' => ProductUnits::amount((int) $data['unit_cost_minor'], (int) $data['quantity'], $unit['measure_scale'])] : [];
+
+            return ['id' => DB::table('purchases')->insertGetId(['tenant_id' => $tenant, ...$data, ...$retail])];
         }
         $purchase = DB::table('purchases')->where('tenant_id', $tenant)->where('id', $data['purchase_id'])->lockForUpdate()->first();
         abort_unless($purchase !== null, 404);
@@ -43,7 +46,9 @@ class Purchasing
                 $this->commerce->fail('La compra no admite esa recepción.');
             }
             $supplier = DB::table('suppliers')->where('tenant_id', $tenant)->where('id', $purchase->supplier_id)->value('name');
-            $receipt = $this->commerce->receive($tenant, ['warehouse_id' => $purchase->warehouse_id, 'product_id' => $purchase->product_id, 'quantity' => $data['quantity'], 'unit_cost_minor' => $purchase->unit_cost_minor, 'supplier' => $supplier, 'reference' => $purchase->reference]);
+            $totalCost = $purchase->total_cost_minor ?? ((int) $purchase->quantity * (int) $purchase->unit_cost_minor);
+            $value = intdiv($totalCost * ($purchase->received + $data['quantity']), $purchase->quantity) - intdiv($totalCost * $purchase->received, $purchase->quantity);
+            $receipt = $this->commerce->receive($tenant, ['warehouse_id' => $purchase->warehouse_id, 'product_id' => $purchase->product_id, 'quantity' => $data['quantity'], 'unit_cost_minor' => $purchase->unit_cost_minor, 'cost_value_minor' => $value, 'supplier' => $supplier, 'reference' => $purchase->reference, 'batch_code' => $data['batch_code'] ?? '', 'expires_on' => $data['expires_on'] ?? null]);
             DB::table('purchase_receipts')->insert(['tenant_id' => $tenant, 'purchase_id' => $purchase->id, 'receipt_id' => $receipt['id'], 'quantity' => $data['quantity']]);
             DB::table('purchases')->where('tenant_id', $tenant)->where('id', $purchase->id)->increment('received', $data['quantity']);
         } elseif ($action === 'purchase_reverse') {
@@ -54,7 +59,8 @@ class Purchasing
             }
             $product = DB::table('products')->where('tenant_id', $tenant)->where('id', $purchase->product_id)->lockForUpdate()->first();
             $quantity = $this->commerce->integer($receipt->quantity);
-            $value = $this->commerce->integer($purchase->unit_cost_minor) * $quantity;
+            $original = DB::table('receipts')->where('tenant_id', $tenant)->where('id', $receipt->receipt_id)->first();
+            $value = (int) ($original->cost_value_minor ?? ($this->commerce->integer($purchase->unit_cost_minor) * $quantity));
             if ($product->cost_units < $receipt->quantity || $product->cost_value_minor < $value || ($product->cost_units === $receipt->quantity && $product->cost_value_minor !== $value)) {
                 $this->commerce->fail('El costo ya fue consumido. Registra una devolución al proveedor con revisión de costos.');
             }
@@ -78,7 +84,8 @@ class Purchasing
         $subtotal = 0;
         foreach ($data['lines'] as $line) {
             abort_unless(DB::table('products')->where('tenant_id', $tenant)->where('id', $line['product_id'])->exists(), 404);
-            $subtotal += $line['quantity'] * $line['unit_cost_minor'];
+            $unit = app(ProductUnits::class)->metadata($tenant, (int) $line['product_id']);
+            $subtotal += ProductUnits::amount((int) $line['unit_cost_minor'], (int) $line['quantity'], $unit['measure_scale']);
         }
         if ($subtotal <= 0 || $subtotal > 999999999 || $data['discount_minor'] > $subtotal) {
             $this->commerce->fail('La compra requiere un subtotal positivo de hasta S/9.999.999,99 y descuento que no lo supere.');
@@ -88,10 +95,16 @@ class Purchasing
         $running = 0;
         $allocated = 0;
         foreach ($data['lines'] as $line) {
-            $running += $line['quantity'] * $line['unit_cost_minor'];
+            $unitMetadata = app(ProductUnits::class)->metadata($tenant, (int) $line['product_id']);
+            $running += ProductUnits::amount((int) $line['unit_cost_minor'], (int) $line['quantity'], $unitMetadata['measure_scale']);
             $target = intdiv($total * $running, $subtotal);
             $value = $target - $allocated;
             $allocated = $target;
+            if ($unitMetadata['measure_scale'] !== 1) {
+                DB::table('purchases')->insert(['tenant_id' => $tenant, 'document_id' => $id, 'supplier_id' => $data['supplier_id'], 'warehouse_id' => $data['warehouse_id'], 'reference' => $data['reference'], 'product_id' => $line['product_id'], 'quantity' => $line['quantity'], 'unit_cost_minor' => intdiv($value * $unitMetadata['measure_scale'] + intdiv($line['quantity'], 2), $line['quantity']), 'total_cost_minor' => $value, ...$unitMetadata]);
+
+                continue;
+            }
             $unit = intdiv($value, $line['quantity']);
             $remainder = $value % $line['quantity'];
             // Split at most two cost lots so every cent survives partial receipts and reversals.
@@ -102,7 +115,8 @@ class Purchasing
                 if ($cost > 999999999) {
                     $this->commerce->fail('El costo distribuido supera el límite por unidad.');
                 }
-                DB::table('purchases')->insert(['tenant_id' => $tenant, 'document_id' => $id, 'supplier_id' => $data['supplier_id'], 'warehouse_id' => $data['warehouse_id'], 'reference' => $data['reference'], 'product_id' => $line['product_id'], 'quantity' => $quantity, 'unit_cost_minor' => $cost]);
+                $retail = config('business.retail_only') ? [...$unitMetadata, 'total_cost_minor' => $quantity * $cost] : [];
+                DB::table('purchases')->insert(['tenant_id' => $tenant, 'document_id' => $id, 'supplier_id' => $data['supplier_id'], 'warehouse_id' => $data['warehouse_id'], 'reference' => $data['reference'], 'product_id' => $line['product_id'], 'quantity' => $quantity, 'unit_cost_minor' => $cost, ...$retail]);
             }
         }
 

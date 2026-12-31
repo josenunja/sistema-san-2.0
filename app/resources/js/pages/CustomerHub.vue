@@ -167,6 +167,26 @@ function readNotifications() {
             </section>
 
             <template v-else>
+                <nav
+                    v-if="profiles.length"
+                    aria-label="Historial completo por tienda"
+                    class="mb-6 rounded-xl border border-emerald-200 bg-white p-4 text-slate-900"
+                >
+                    <p class="mb-3 text-sm">
+                        Aquí ves tus pedidos recientes. Abre una tienda para
+                        consultar todo su historial.
+                    </p>
+                    <div class="flex flex-wrap gap-3">
+                        <Link
+                            v-for="profile in profiles"
+                            :key="profile.store.slug"
+                            :href="`/tienda/${profile.store.slug}/cuenta`"
+                            class="rounded-lg border px-3 py-2 text-sm text-emerald-800"
+                        >
+                            {{ profile.store.name }} →
+                        </Link>
+                    </div>
+                </nav>
                 <section
                     v-if="notifications.length"
                     class="customer-notifications"

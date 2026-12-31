@@ -18,21 +18,29 @@ $appTarget=Join-Path $target 'app'
 & robocopy $appSource $appTarget /E /XJ /NFL /NDL /NJH /NJS /NP /XD .git vendor node_modules .agents .codex .claude .cursor .junie .vscode .phpunit.cache .cache .vite .vite-temp (Join-Path $appSource 'storage') (Join-Path $appSource 'public/storage') (Join-Path $appSource 'bootstrap/cache') /XF .env '.env.*' auth.json hot .phpunit.result.cache .php-cs-fixer.cache '*.log' '*.pem' '*.key' '*.pfx' '*.p12' '*.dump' '*.ssbk' | Out-Null
 if($LASTEXITCODE -ge 8){throw 'No se pudo preparar la copia de código.'}
 Copy-Item -LiteralPath (Join-Path $root 'docs') -Destination $target -Recurse
+foreach($file in @('README.md','AGENTS.md','.gitignore','.gitattributes')){Copy-Item -LiteralPath (Join-Path $root $file) -Destination $target}
+$manual=Join-Path $root 'output/pdf/Manual_completo_SAS_SAN.pdf'
+if(Test-Path -LiteralPath $manual){$manualTarget=Join-Path $target 'output/pdf';New-Item -ItemType Directory -Path $manualTarget -Force | Out-Null;Copy-Item -LiteralPath $manual -Destination $manualTarget}
 if(Test-Path -LiteralPath (Join-Path $root '.github')){Copy-Item -LiteralPath (Join-Path $root '.github') -Destination $target -Recurse}
 foreach($folder in @('scripts','licenses')){if(Test-Path -LiteralPath (Join-Path $root $folder)){Copy-Item -LiteralPath (Join-Path $root $folder) -Destination $target -Recurse}}
 foreach($file in Get-ChildItem -LiteralPath $root -Filter '*.ps1' -File){Copy-Item -LiteralPath $file.FullName -Destination $target}
 foreach($dir in @('storage/app/private','storage/framework/cache/data','storage/framework/sessions','storage/framework/views','storage/logs','bootstrap/cache')){New-Item -ItemType Directory -Force -Path (Join-Path $appTarget $dir) | Out-Null}
 $instanceTag=[guid]::NewGuid().ToString('N').Substring(0,8)
 $projectName='negocio-'+$Identificador+'-'+$instanceTag
-$values=@{APP_NAME='"'+$Nombre+'"';VITE_APP_NAME='"'+$Nombre+'"';APP_URL="http://localhost:$Puerto";APP_PORT="$Puerto";BUSINESS_MODE=$Modo;BUSINESS_SLUG=$Identificador;BUSINESS_NAME='"'+$Nombre+'"';BUSINESS_TYPE=$Rubro;COMPOSE_PROJECT_NAME=$projectName;SESSION_COOKIE='negocio_'+$Identificador.Replace('-','_')+'_'+$instanceTag+'_session';APP_KEY='';DB_PASSWORD=''}
+$initialBusinessSlug=if($Modo -eq 'single'){$Identificador}else{''}
+$initialBusinessName=if($Modo -eq 'single'){'"'+$Nombre+'"'}else{''}
+$values=@{APP_NAME='"'+$Nombre+'"';VITE_APP_NAME='"'+$Nombre+'"';APP_URL="http://localhost:$Puerto";APP_PORT="$Puerto";BUSINESS_MODE=$Modo;BUSINESS_SLUG=$initialBusinessSlug;BUSINESS_NAME=$initialBusinessName;BUSINESS_TYPE=$Rubro;COMPOSE_PROJECT_NAME=$projectName;SESSION_COOKIE='negocio_'+$Identificador.Replace('-','_')+'_'+$instanceTag+'_session';APP_KEY='';DB_PASSWORD=''}
 $lines=Get-Content -LiteralPath (Join-Path $appSource '.env.example')
 $result=foreach($line in $lines){if($line -match '^([A-Z_][A-Z0-9_]*)='){$key=$matches[1];if($values.ContainsKey($key)){"$key=$($values[$key])";$values.Remove($key)}else{$line}}else{$line}}
 foreach($key in $values.Keys){$result+="$key=$($values[$key])"}
 [IO.File]::WriteAllLines((Join-Path $appTarget '.env.example'),$result,[Text.UTF8Encoding]::new($false))
+$modeDescription=if($Modo -eq 'single'){'Modo de una empresa por instalación. La portada y la gestión se limitan al negocio configurado.'}else{'Modo plataforma. La cuenta administradora puede crear empresas e invitar a sus propietarios; cada empresa conserva sus permisos y datos aislados.'}
 $instructions=@"
 # $Nombre
 
-Copia independiente preparada para una sola empresa. No contiene cuentas, productos, fotos privadas, claves ni bases de otra instalación.
+Instalación independiente preparada sin cuentas, productos, fotos privadas, claves ni bases de otra instalación.
+
+$modeDescription
 
 En un equipo con Docker Desktop sano, Node y npm: abrir PowerShell aquí y ejecutar:
 

@@ -1,4 +1,20 @@
 # Modelo implementado
+
+Estado revisado el 19/12/2026. La base local contiene 52 tablas públicas y 23 migraciones aplicadas; 38 tablas tienen RLS y FORCE RLS. El diagrama inicial de abajo muestra solo el núcleo de acceso, no el modelo comercial completo.
+
+| Dominio | Entidades principales / responsabilidad |
+|---|---|
+| Acceso | Usuarios, sesiones, claves de acceso, empresas, membresías e invitaciones. Roles owner/catalog/cashier/warehouse; propietario de plataforma independiente de membresía comercial. |
+| Catálogo | Productos/variantes por SKU, imágenes, importaciones y configuración versionada de tienda. |
+| Inventario | Almacenes, posiciones, movimientos, recepciones, transferencias, conteos y costos. |
+| Compras | Proveedores, documentos/líneas de compra y recepciones parciales. |
+| Venta | Clientes, pedidos/líneas, pagos, ventas, devoluciones y reembolsos compensatorios. |
+| Caja y crédito | Sesiones de caja, entradas, cierres, gastos y políticas de crédito del cliente. |
+| Precio y entrega | Cupones, reglas programadas de precio, zonas y franjas de entrega. |
+| Trazabilidad | Eventos de pedido, avisos al comprador, auditoría e idempotencia. |
+| Offline | Dispositivos, asignaciones exclusivas y revisiones/conciliación de operaciones. |
+
+Las migraciones en `app/database/migrations/` son la fuente exacta de tablas, claves, índices, restricciones, políticas y triggers. El dinero usa céntimos; los timestamps se guardan en UTC y los filtros diarios comerciales usan America/Lima. Los saldos no se deben reconstruir borrando movimientos históricos.
 ```mermaid
 erDiagram
  users ||--o{ memberships : pertenece

@@ -1,9 +1,17 @@
 <script setup lang="ts">
 import { useForm } from '@inertiajs/vue3';
 import { minor } from '@/lib/commerce';
-defineProps<{
+import { baseQuantity } from '@/lib/units';
+import ProductSearch from '@/components/ProductSearch.vue';
+const props = defineProps<{
     tenant: { slug: string };
-    products: { id: number; name: string; sku: string }[];
+    products: {
+        id: number;
+        name: string;
+        sku: string;
+        measure_scale?: number;
+        measure_unit?: string;
+    }[];
     warehouses: { id: number; name: string }[];
     suppliers: Record<string, string | number | boolean | null>[];
 }>();
@@ -16,6 +24,27 @@ const form = useForm({
     discount: '0',
     lines: [{ product_id: '', quantity: 1, unit_cost: '' }],
 });
+const emit = defineEmits<{
+    selected: [
+        product: { id: number; name: string; sku: string; price_minor: number },
+    ];
+}>();
+function selectProduct(product: {
+    id: number;
+    name: string;
+    sku: string;
+    price_minor: number;
+}) {
+    emit('selected', product);
+    const empty = form.lines.find((line) => !line.product_id);
+    if (empty) empty.product_id = String(product.id);
+    else if (form.lines.length < 100)
+        form.lines.push({
+            product_id: String(product.id),
+            quantity: 1,
+            unit_cost: '',
+        });
+}
 function save(slug: string) {
     try {
         form.transform((data) => ({
@@ -28,7 +57,12 @@ function save(slug: string) {
             discount_minor: minor(data.discount || '0'),
             lines: data.lines.map((line) => ({
                 product_id: Number(line.product_id),
-                quantity: line.quantity,
+                quantity: baseQuantity(
+                    line.quantity,
+                    props.products.find(
+                        (p) => p.id === Number(line.product_id),
+                    ),
+                ),
                 unit_cost_minor: minor(line.unit_cost),
             })),
         })).post(`/gestion/${slug}/operacion`, {
@@ -49,6 +83,7 @@ function save(slug: string) {
             Nueva compra con varios productos
         </summary>
         <form class="mt-6 grid gap-4" @submit.prevent="save(tenant.slug)">
+            <ProductSearch :slug="tenant.slug" @selected="selectProduct" />
             <div class="grid gap-4 md:grid-cols-3">
                 <label
                     >Proveedor<select
@@ -116,7 +151,24 @@ function save(slug: string) {
                         v-model.number="line.quantity"
                         required
                         type="number"
-                        min="1"
+                        :min="
+                            Number(
+                                products.find(
+                                    (p) => p.id === Number(line.product_id),
+                                )?.measure_scale || 1,
+                            ) > 1
+                                ? 0.001
+                                : 1
+                        "
+                        :step="
+                            Number(
+                                products.find(
+                                    (p) => p.id === Number(line.product_id),
+                                )?.measure_scale || 1,
+                            ) > 1
+                                ? 0.001
+                                : 1
+                        "
                         max="1000000"
                         class="mt-2 w-full rounded-lg border p-2"
                 /></label>

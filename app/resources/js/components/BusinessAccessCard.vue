@@ -53,10 +53,21 @@ const platform = computed(() => page.props.platformAccess);
             <Store class="size-5 shrink-0" />
             <h2>{{ access.name }}</h2>
         </div>
-        <p v-if="access.requiresMfa" class="mt-2 text-sm leading-6">
+        <p
+            v-if="access.requiresMfa && page.props.retailOnly"
+            class="mt-2 text-sm leading-6"
+        >
+            Activa la verificación en dos pasos para administrar productos,
+            inventario y caja.
+        </p>
+        <p v-else-if="access.requiresMfa" class="mt-2 text-sm leading-6">
             Tu cuenta ya tiene acceso a este negocio. Activa la verificación en
             dos pasos para administrar productos, inventario y ventas. Puedes
             ver tu tienda mientras completas este paso.
+        </p>
+        <p v-else-if="page.props.retailOnly" class="mt-2 text-sm leading-6">
+            La seguridad de tu cuenta está configurada. Continúa al sistema de
+            ventas e inventario.
         </p>
         <p v-else class="mt-2 text-sm leading-6">
             La seguridad de tu cuenta está configurada. Continúa a tu negocio o
@@ -73,7 +84,7 @@ const platform = computed(() => page.props.platformAccess);
                     >Entrar a mi negocio<ArrowRight class="size-4"
                 /></Link>
             </Button>
-            <Button as-child variant="outline">
+            <Button v-if="!page.props.retailOnly" as-child variant="outline">
                 <Link :href="access.storeUrl"
                     ><Store class="size-4" />Ver mi tienda</Link
                 >

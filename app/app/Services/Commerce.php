@@ -70,7 +70,10 @@ class Commerce
         return DB::table('stock_positions')->where('tenant_id', $tenant)->where('warehouse_id', $warehouse)->where('product_id', $product)->lockForUpdate()->first();
     }
 
-    public function move(int $tenant, int $warehouse, int $product, int $physical, int $reserved, int $blocked, int $offline, string $kind, string $reason, string $reference = '', ?int $costDelta = null): void
+    /** @param array<string,mixed> $batch
+     * @return list<array{quantity:int,batch_code:string,expires_on:?string}>
+     */
+    public function move(int $tenant, int $warehouse, int $product, int $physical, int $reserved, int $blocked, int $offline, string $kind, string $reason, string $reference = '', ?int $costDelta = null, array $batch = []): array
     {
         $p = $this->position($tenant, $warehouse, $product);
         $values = ['physical' => $p->physical + $physical, 'reserved' => $p->reserved + $reserved, 'blocked' => $p->blocked + $blocked, 'offline' => $p->offline + $offline];
@@ -80,8 +83,11 @@ class Commerce
         if (min($values) < 0 || $values['physical'] < $values['reserved'] + $values['blocked'] + $values['offline']) {
             $this->fail('Existencias insuficientes o comprometidas en otra operación.');
         }
+        $allocations = app(StockBatches::class)->apply($tenant, $warehouse, $product, $p, $values, $physical, $blocked, $kind, $reference, $batch);
         DB::table('stock_positions')->where('tenant_id', $tenant)->where('warehouse_id', $warehouse)->where('product_id', $product)->update($values);
         DB::table('stock_movements')->insert(['tenant_id' => $tenant, 'warehouse_id' => $warehouse, 'product_id' => $product, 'quantity' => $physical, 'reserved_delta' => $reserved, 'blocked_delta' => $blocked, 'offline_delta' => $offline, 'kind' => $kind, 'reason' => $reason, 'reference' => $reference, 'actor_id' => auth()->id(), 'pool_value_delta_minor' => $costDelta]);
+
+        return $allocations;
     }
 
     /**
@@ -90,9 +96,16 @@ class Commerce
      */
     public function receive(int $tenant, array $data): array
     {
-        $id = DB::table('receipts')->insertGetId(['tenant_id' => $tenant, 'warehouse_id' => $data['warehouse_id'], 'product_id' => $data['product_id'], 'quantity' => $data['quantity'], 'unit_cost_minor' => $data['unit_cost_minor'], 'supplier' => $data['supplier'], 'reference' => $data['reference'], 'actor_id' => auth()->id()]);
-        $this->move($tenant, $data['warehouse_id'], $data['product_id'], $data['quantity'], 0, 0, 0, 'receipt', $data['supplier'], (string) $id);
-        DB::table('products')->where('tenant_id', $tenant)->where('id', $data['product_id'])->incrementEach(['cost_units' => $data['quantity'], 'cost_value_minor' => $data['quantity'] * $data['unit_cost_minor']]);
+        if (! empty($data['expires_on']) && $data['expires_on'] < now('America/Lima')->toDateString()) {
+            $this->fail('No se puede recibir mercadería vencida como stock apto.');
+        }
+        $unit = app(ProductUnits::class)->metadata($tenant, (int) $data['product_id']);
+        $value = $data['cost_value_minor'] ?? ProductUnits::amount((int) $data['unit_cost_minor'], (int) $data['quantity'], $unit['measure_scale']);
+        $batch = ['batch_code' => $data['batch_code'] ?? '', 'expires_on' => $data['expires_on'] ?? null];
+        $retail = config('business.retail_only') ? [...$unit, ...$batch, 'cost_value_minor' => $value] : [];
+        $id = DB::table('receipts')->insertGetId(['tenant_id' => $tenant, 'warehouse_id' => $data['warehouse_id'], 'product_id' => $data['product_id'], 'quantity' => $data['quantity'], 'unit_cost_minor' => $data['unit_cost_minor'], 'supplier' => $data['supplier'], 'reference' => $data['reference'], 'actor_id' => auth()->id(), ...$retail]);
+        $this->move($tenant, $data['warehouse_id'], $data['product_id'], $data['quantity'], 0, 0, 0, 'receipt', $data['supplier'], (string) $id, $value, $batch);
+        DB::table('products')->where('tenant_id', $tenant)->where('id', $data['product_id'])->incrementEach(['cost_units' => $data['quantity'], 'cost_value_minor' => $value]);
 
         return ['id' => $id];
     }
@@ -108,7 +121,10 @@ class Commerce
         }
         abort_unless(DB::table('warehouses')->where('tenant_id', $tenant)->where('id', $data['destination_id'])->exists(), 404);
         $id = DB::table('transfers')->insertGetId(['tenant_id' => $tenant, ...$data]);
-        $this->move($tenant, $data['source_id'], $data['product_id'], -$this->integer($data['quantity']), 0, 0, 0, 'transfer_out', 'Despacho a tránsito', (string) $id);
+        $batches = $this->move($tenant, $data['source_id'], $data['product_id'], -$this->integer($data['quantity']), 0, 0, 0, 'transfer_out', 'Despacho a tránsito', (string) $id);
+        if (config('business.retail_only')) {
+            DB::table('transfers')->where('tenant_id', $tenant)->where('id', $id)->update(['batch_allocations' => json_encode($batches, JSON_THROW_ON_ERROR)]);
+        }
 
         return ['id' => $id];
     }
@@ -125,7 +141,13 @@ class Commerce
         if ($damaged < 0 || $damaged > $data['quantity'] || $transfer->received + $transfer->damaged + $data['quantity'] > $transfer->quantity) {
             $this->fail('La recepción supera las unidades en tránsito.');
         }
-        $this->move($tenant, $transfer->destination_id, $transfer->product_id, $data['quantity'], 0, $damaged, 0, 'transfer_in', $damaged ? 'Recepción de traslado con unidades dañadas bloqueadas' : 'Recepción de traslado', (string) $transfer->id);
+        $portions = app(StockBatches::class)->transferPortions(json_decode($transfer->batch_allocations ?? '[]', true), (int) $transfer->received + (int) $transfer->damaged, (int) $data['quantity']);
+        $remainingDamaged = $damaged;
+        foreach ($portions as $portion) {
+            $blocked = min($remainingDamaged, $portion['quantity']);
+            $this->move($tenant, $transfer->destination_id, $transfer->product_id, $portion['quantity'], 0, $blocked, 0, 'transfer_in', $blocked ? 'Recepción de traslado con unidades dañadas bloqueadas' : 'Recepción de traslado', (string) $transfer->id, null, $portion);
+            $remainingDamaged -= $blocked;
+        }
         DB::table('transfers')->where('tenant_id', $tenant)->where('id', $transfer->id)->update(['received' => $transfer->received + $data['quantity'] - $damaged, 'damaged' => $transfer->damaged + $damaged]);
 
         return ['id' => $transfer->id];
@@ -168,7 +190,7 @@ class Commerce
             } else {
                 $product->price_minor = app(ScheduledPrices::class)->price($product, $scheduledRules);
             }
-            $base = $product->price_minor * $item['quantity'];
+            $base = ProductUnits::amount((int) $product->price_minor, (int) $item['quantity'], (int) ($product->measure_scale ?? 1));
             $applies = $coupon && (! $coupon->category || $coupon->category === $product->category) && (! $coupon->product_id || $coupon->product_id === $product->id);
             $eligible[] = $applies ? $base : 0;
             $off = $applies && ! $coupon->amount_minor ? intdiv($base * $coupon->percent + 50, 100) : 0;
@@ -177,7 +199,8 @@ class Commerce
                 $this->fail('El subtotal supera el límite operativo de S/ 9,999,999.99 por documento.');
             }
             $discount += $off;
-            $lines[] = ['product_id' => $product->id, 'sku' => $product->sku, 'name' => $product->name, 'quantity' => $item['quantity'], 'unit_minor' => $product->price_minor, 'discount_minor' => $off, 'total_minor' => $base - $off];
+            $unit = config('business.retail_only') ? ['measure_unit' => $product->measure_unit ?? 'un', 'measure_scale' => (int) ($product->measure_scale ?? 1)] : [];
+            $lines[] = ['product_id' => $product->id, 'sku' => $product->sku, 'name' => $product->name, 'quantity' => $item['quantity'], 'unit_minor' => $product->price_minor, 'discount_minor' => $off, 'total_minor' => $base - $off, ...$unit];
         }
         if ($coupon && $subtotal < $coupon->minimum_minor) {
             $this->fail('No se alcanza la compra mínima del cupón.');
@@ -194,7 +217,7 @@ class Commerce
                 $running += $eligible[$index];
                 $cumulative = intdiv($discount * $running, $eligibleTotal);
                 $line['discount_minor'] = $cumulative - $allocated;
-                $line['total_minor'] = $line['unit_minor'] * $line['quantity'] - $line['discount_minor'];
+                $line['total_minor'] = ProductUnits::amount((int) $line['unit_minor'], (int) $line['quantity'], (int) ($line['measure_scale'] ?? 1)) - $line['discount_minor'];
                 $allocated = $cumulative;
             }
             unset($line);
@@ -290,17 +313,23 @@ class Commerce
             abort_unless($customer !== null, 404);
         }
         $cashApplied = $pos ? (int) ($data['cash_minor'] ?? 0) : 0;
+        if ($cashApplied > 0 && ! PaymentMethods::enabled($tenant, 'cash')) {
+            $this->fail('El efectivo está deshabilitado en la configuración de caja.');
+        }
         $digital = $pos ? ($data['payments'] ?? []) : [];
         $digitalTotal = 0;
         foreach ($digital as $payment) {
-            if (! in_array($payment['method'], ['yape', 'bcp'], true) || $payment['amount_minor'] <= 0 || empty($payment['reference'])) {
+            if (! in_array($payment['method'], PaymentMethods::digital(), true) || $payment['amount_minor'] <= 0 || empty($payment['reference'])) {
                 $this->fail('Cada pago digital requiere medio, importe y referencia.');
             }
             $digitalTotal += $payment['amount_minor'];
         }
         $paid = $cashApplied;
-        if ($digital && DB::table('memberships')->where('tenant_id', $tenant)->where('user_id', auth()->id())->value('role') !== 'owner') {
+        if ($digital && ! config('business.retail_only') && DB::table('memberships')->where('tenant_id', $tenant)->where('user_id', auth()->id())->value('role') !== 'owner') {
             $this->fail('El propietario debe verificar los pagos digitales antes de registrar esta venta mixta.');
+        }
+        if ($digital && config('business.retail_only') && empty($data['digital_verified'])) {
+            $this->fail('Verifica el pago digital en el terminal o cuenta receptora y confirma su registro manual.');
         }
         $paid += $digitalTotal;
         $total = $quote['total_minor'] + $delivery;
@@ -328,7 +357,7 @@ class Commerce
             'boleta' => 'boleta',
             default => 'ticket',
         };
-        if (config('business.internal_documents_only') && $documentType !== 'ticket') {
+        if (config('business.internal_documents_only') && ! config('business.demo_receipts') && $documentType !== 'ticket') {
             $this->fail('Esta entrega permite únicamente notas de venta internas. La facturación electrónica no está habilitada.');
         }
         $customerDocType = (string) ($data['customer_document_type'] ?? ($documentType === 'factura' ? 'ruc' : 'dni'));
@@ -428,7 +457,8 @@ class Commerce
                 $this->pay($tenant, ['order_id' => $id, 'amount_minor' => $cashApplied, 'method' => 'cash', 'cash_session_id' => $cash->id, 'reference' => null], true);
             }
             foreach ($digital as $payment) {
-                $this->pay($tenant, ['order_id' => $id, ...$payment], true);
+                $shift = config('business.retail_only') ? ['cash_session_id' => $cash->id] : [];
+                $this->pay($tenant, ['order_id' => $id, ...$payment, ...$shift], true);
             }
             if ($data['delivery_method'] === 'pickup' && ($data['delivered_now'] ?? false)) {
                 DB::table('orders')->where('tenant_id', $tenant)->where('id', $id)->update(['delivery_status' => 'delivered']);
@@ -545,6 +575,9 @@ class Commerce
         if (! $cash) {
             $this->fail('No tienes una caja abierta autorizada para esta operación.');
         }
+        if (config('desktop.installed') && (int) $cash->terminal_number !== app(RetailTerminal::class)->number()) {
+            $this->fail('Este turno pertenece a otra caja física. Selecciona el turno de este puesto.');
+        }
         app(WarehouseAccess::class)->check($tenant, (int) $cash->warehouse_id);
 
         return $cash;
@@ -556,6 +589,9 @@ class Commerce
      */
     public function pay(int $tenant, array $data, bool $verified): array
     {
+        if (! PaymentMethods::enabled($tenant, $data['method'])) {
+            $this->fail('Este medio de pago no está configurado.');
+        }
         $order = $this->order($tenant, $data['order_id']);
         if (! in_array($order->status, ['reserved', 'confirmed'], true)) {
             $this->fail('No se puede cobrar un pedido cancelado o vencido.');
@@ -574,18 +610,21 @@ class Commerce
             $cashId = $this->cashSession($tenant, $data['cash_session_id'])->id;
         } else {
             $settings = json_decode(DB::table('tenants')->where('id', $tenant)->value('settings'), true) ?: [];
-            if (empty($settings[$data['method'].'_instructions'])) {
+            if (config('business.retail_only') ? ! in_array($data['method'], $settings['retail_payment_methods'] ?? PaymentMethods::all(), true) : empty($settings[$data['method'].'_instructions'])) {
                 $this->fail('Este medio de pago no está configurado.');
             }
             if (empty($data['reference'])) {
                 $this->fail('Ingresa una referencia de pago.');
+            }
+            if (config('business.retail_only') && ! empty($data['cash_session_id'])) {
+                $cashId = $this->cashSession($tenant, $data['cash_session_id'])->id;
             }
         }
         if (! empty($data['reference']) && DB::table('payments')->where('tenant_id', $tenant)->where('method', $data['method'])->where('reference', $data['reference'])->where('status', '!=', 'rejected')->exists()) {
             $this->fail('La referencia ya fue registrada; revisa si corresponde a otro pago.');
         }
         $id = DB::table('payments')->insertGetId(['tenant_id' => $tenant, 'order_id' => $order->id, 'method' => $data['method'], 'status' => $verified ? 'verified' : 'pending', 'amount_minor' => $data['amount_minor'], 'reference' => $data['reference'] ?? null, 'cash_session_id' => $cashId, 'verified_at' => $verified ? now() : null]);
-        if ($cashId) {
+        if ($cashId && $data['method'] === 'cash') {
             DB::table('cash_entries')->insert(['tenant_id' => $tenant, 'cash_session_id' => $cashId, 'amount_minor' => $data['amount_minor'], 'reason' => 'Cobro '.$order->id]);
         }
         $this->recordOrderEvent(
@@ -727,7 +766,8 @@ class Commerce
         $amount = intdiv($line->total_minor * ($line->returned + $data['quantity']), $line->quantity) - intdiv($line->total_minor * $line->returned, $line->quantity);
         $cost = $line->cost_minor === null ? 0 : intdiv($line->cost_minor * ($line->returned + $data['quantity']), $line->quantity) - intdiv($line->cost_minor * $line->returned, $line->quantity);
         $id = DB::table('returns')->insertGetId(['tenant_id' => $tenant, 'order_line_id' => $line->id, 'quantity' => $data['quantity'], 'condition' => $data['condition'], 'amount_minor' => $amount, 'cost_minor' => $line->cost_minor === null ? null : $cost, 'reason' => $data['reason']]);
-        $this->move($tenant, $order->warehouse_id, $line->product_id, $data['quantity'], 0, $data['condition'] === 'damaged' ? $data['quantity'] : 0, 0, 'return', $data['reason'], (string) $id);
+        $batch = config('business.retail_only') ? app(StockBatches::class)->returnMetadata($tenant, (int) $line->product_id, $order->id) : [];
+        $this->move($tenant, $order->warehouse_id, $line->product_id, $data['quantity'], 0, $data['condition'] === 'damaged' ? $data['quantity'] : 0, 0, 'return', $data['reason'], (string) $id, $cost, $batch);
         DB::table('products')->where('tenant_id', $tenant)->where('id', $line->product_id)->incrementEach(['cost_units' => $data['quantity'], 'cost_value_minor' => $cost]);
         if ($line->cost_minor === null) {
             DB::table('products')->where('tenant_id', $tenant)->where('id', $line->product_id)->update(['cost_complete' => false]);

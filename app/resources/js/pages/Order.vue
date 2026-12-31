@@ -4,6 +4,12 @@ import { Head, Link, router, useForm, usePage } from '@inertiajs/vue3';
 import { CheckCircle2, Clock3 } from '@lucide/vue';
 import BusinessShell from '@/components/BusinessShell.vue';
 import { money, minor, state, localDate } from '@/lib/commerce';
+import {
+    quantity,
+    baseQuantity,
+    measureScale,
+    paymentMethods,
+} from '@/lib/units';
 type Line = {
     id?: number;
     name: string;
@@ -13,6 +19,8 @@ type Line = {
     unit_minor: number;
     discount_minor: number;
     total_minor: number;
+    measure_unit?: string;
+    measure_scale?: number;
 };
 type Payment = {
     id: number;
@@ -74,12 +82,29 @@ const props = defineProps<{
         bcp_instructions?: string;
     };
     whatsapp: string | null;
+    receiptCompany?: Record<string, string | null>;
 }>();
 const page = usePage();
 const busy = ref(false);
 const errors = ref<Record<string, string>>({});
 const key = ref(crypto.randomUUID());
+const pdfMessage = ref('');
+const desktopPdf = typeof window !== 'undefined' && !!window.sasDesktop;
+async function saveReceiptPdf() {
+    try {
+        const result = await window.sasDesktop?.saveReceiptPdf();
+        pdfMessage.value = result?.saved ? 'Comprobante PDF guardado.' : '';
+    } catch (error) {
+        errors.value = { operation: (error as Error).message };
+    }
+}
 const fiscalTitle = computed(() => {
+    if (page.props.demoReceipts)
+        return props.order.document_type === 'factura'
+            ? 'FACTURA DE DEMOSTRACIÓN'
+            : props.order.document_type === 'boleta'
+              ? 'BOLETA DE DEMOSTRACIÓN'
+              : 'NOTA DE VENTA INTERNA';
     switch (props.order.document_type) {
         case 'factura':
             return 'FACTURA ELECTRÓNICA';
@@ -250,7 +275,9 @@ function printTicket() {
 }
 </script>
 <template>
-    <Head :title="`Pedido ${order.id.slice(0, 8)}`" /><component
+    <Head
+        :title="`${page.props.retailOnly ? 'Venta' : 'Pedido'} ${order.id.slice(0, 8)}`"
+    /><component
         :is="managing ? BusinessShell : 'main'"
         :tenant="tenant"
         :role="role"
@@ -268,7 +295,11 @@ function printTicket() {
                     class="text-sm text-emerald-700 print:hidden"
                     >←
                     {{
-                        managing ? 'Pedidos y ventas' : 'Volver a la tienda'
+                        managing
+                            ? page.props.retailOnly
+                                ? 'Ventas realizadas'
+                                : 'Pedidos y ventas'
+                            : 'Volver a la tienda'
                     }}</Link
                 >
                 <p class="mt-6 text-xs tracking-widest text-slate-500">
@@ -276,7 +307,8 @@ function printTicket() {
                 </p>
                 <div class="mt-2 flex flex-wrap items-center gap-3">
                     <h1 class="text-3xl font-semibold">
-                        Pedido {{ order.id.slice(0, 8) }}
+                        {{ page.props.retailOnly ? 'Venta' : 'Pedido' }}
+                        {{ order.id.slice(0, 8) }}
                     </h1>
                     <span
                         class="rounded-lg bg-emerald-100 px-3 py-1 font-mono text-xs font-semibold text-emerald-800"
@@ -295,7 +327,22 @@ function printTicket() {
             >
                 Imprimir comprobante
             </button>
+            <button
+                v-if="desktopPdf && order.status === 'confirmed'"
+                type="button"
+                class="retail-download print:hidden"
+                @click="saveReceiptPdf"
+            >
+                Guardar comprobante PDF
+            </button>
         </div>
+        <p v-if="page.props.demoReceipts" class="retail-notice print:hidden">
+            COMPROBANTE DE DEMOSTRACIÓN · SIN VALIDEZ FISCAL · NO ENVIADO A
+            SUNAT
+        </p>
+        <p v-if="pdfMessage" role="status" class="retail-notice print:hidden">
+            {{ pdfMessage }}
+        </p>
         <p
             v-if="page.props.success"
             role="status"
@@ -345,7 +392,7 @@ function printTicket() {
                 {{ money(Number(order.change_minor)) }}
             </p>
         </div>
-        <section class="order-status-experience">
+        <section v-if="!page.props.retailOnly" class="order-status-experience">
             <div class="order-next-step">
                 <Clock3 :size="21" />
                 <div>
@@ -402,11 +449,12 @@ function printTicket() {
                             </p>
                         </td>
                         <td class="p-4">
-                            {{ l.quantity
+                            {{ quantity(l.quantity, l) }}
+                            {{ l.measure_unit || 'un'
                             }}<span
                                 v-if="l.returned"
                                 class="block text-xs text-slate-500"
-                                >{{ l.returned }} devueltas</span
+                                >{{ quantity(l.returned, l) }} devueltas</span
                             >
                         </td>
                         <td class="p-4">{{ money(l.unit_minor) }}</td>
@@ -525,7 +573,17 @@ function printTicket() {
             class="print-ticket hidden font-mono text-xs leading-tight text-black print:block"
         >
             <div class="border-b border-dashed border-black pb-2 text-center">
-                <h1 class="text-sm font-bold uppercase">{{ tenant.name }}</h1>
+                <h1 class="text-sm font-bold uppercase">
+                    {{ receiptCompany?.legal_name || tenant.name }}
+                </h1>
+                <p v-if="receiptCompany?.ruc">RUC {{ receiptCompany.ruc }}</p>
+                <p v-if="receiptCompany?.address">
+                    {{ receiptCompany.address }}
+                </p>
+                <p v-if="receiptCompany?.phone">{{ receiptCompany.phone }}</p>
+                <p v-if="page.props.demoReceipts" class="mt-1 font-bold">
+                    DEMOSTRACIÓN · SIN VALIDEZ FISCAL
+                </p>
                 <p class="mt-1 text-[11px] font-bold">{{ fiscalTitle }}</p>
                 <p class="mt-0.5 text-sm font-bold tracking-widest">
                     {{ fiscalCorrelative }}
@@ -583,7 +641,10 @@ function printTicket() {
                 <tbody>
                     <tr v-for="l in lines" :key="l.sku">
                         <td class="py-1">
-                            <div>{{ l.quantity }} × {{ l.name }}</div>
+                            <div>
+                                {{ quantity(l.quantity, l) }}
+                                {{ l.measure_unit || 'un' }} × {{ l.name }}
+                            </div>
                             <div class="text-[9px] text-slate-500">
                                 {{ l.sku }}
                             </div>
@@ -642,8 +703,11 @@ function printTicket() {
             </div>
 
             <div class="pt-3 text-center text-[10px]">
+                <p v-if="page.props.demoReceipts">
+                    COMPROBANTE DE PRUEBA · SIN ENVÍO NI ACEPTACIÓN SUNAT
+                </p>
                 <p
-                    v-if="
+                    v-else-if="
                         order.document_type === 'factura' ||
                         order.document_type === 'boleta'
                     "
@@ -651,7 +715,12 @@ function printTicket() {
                     Representación impresa del Comprobante de Pago Electrónico.
                 </p>
                 <p v-else>NOTA DE VENTA / TICKET DE CONTROL INTERNO</p>
-                <p class="mt-1 font-bold">¡Gracias por su preferencia!</p>
+                <p class="mt-1 font-bold">
+                    {{
+                        receiptCompany?.receipt_footer ||
+                        '¡Gracias por su preferencia!'
+                    }}
+                </p>
             </div>
         </div>
         <div class="print:hidden">
@@ -711,6 +780,7 @@ function printTicket() {
                         class="flex flex-wrap gap-3"
                     >
                         <a
+                            v-if="!page.props.retailOnly"
                             :href="`/gestion/${tenant.slug}/constancia/${p.id}`"
                             class="text-emerald-700"
                             >Descargar constancia</a
@@ -741,7 +811,7 @@ function printTicket() {
                         >
                     </div>
                 </div>
-                <p class="text-xs text-slate-500">
+                <p v-if="!page.props.retailOnly" class="text-xs text-slate-500">
                     Una constancia es evidencia pendiente de revisión; su
                     registro no confirma el ingreso del dinero.
                 </p>
@@ -909,6 +979,23 @@ function printTicket() {
                             <option value="cash">Efectivo</option>
                             <option value="yape">Yape (pendiente)</option>
                             <option value="bcp">BCP (pendiente)</option>
+                            <template v-if="page.props.retailOnly"
+                                ><option
+                                    v-for="[
+                                        key,
+                                        label,
+                                    ] in paymentMethods.filter(
+                                        ([key]) =>
+                                            !['cash', 'yape', 'bcp'].includes(
+                                                key,
+                                            ),
+                                    )"
+                                    :key="key"
+                                    :value="key"
+                                >
+                                    {{ label }} (por verificar)
+                                </option></template
+                            >
                         </select></label
                     ><label
                         v-if="payment.method === 'cash'"
@@ -945,7 +1032,14 @@ function printTicket() {
                     @submit.prevent="
                         send('return', {
                             line_id: reversal.line_id,
-                            quantity: reversal.quantity,
+                            quantity: baseQuantity(
+                                reversal.quantity,
+                                lines.find(
+                                    (l) =>
+                                        String(l.id) ===
+                                        String(reversal.line_id),
+                                ),
+                            ),
                             condition: reversal.condition,
                             reason: reversal.reason,
                         })
@@ -969,7 +1063,8 @@ function printTicket() {
                                 :value="l.id"
                             >
                                 {{ l.name }} ·
-                                {{ l.quantity - l.returned }} disponibles para
+                                {{ quantity(l.quantity - l.returned, l) }}
+                                {{ l.measure_unit || 'un' }} disponibles para
                                 devolución
                             </option>
                         </select></label
@@ -978,7 +1073,28 @@ function printTicket() {
                             v-model.number="reversal.quantity"
                             type="number"
                             required
-                            min="1"
+                            :min="
+                                measureScale(
+                                    lines.find(
+                                        (l) =>
+                                            String(l.id) ===
+                                            String(reversal.line_id),
+                                    ),
+                                ) > 1
+                                    ? 0.001
+                                    : 1
+                            "
+                            :step="
+                                measureScale(
+                                    lines.find(
+                                        (l) =>
+                                            String(l.id) ===
+                                            String(reversal.line_id),
+                                    ),
+                                ) > 1
+                                    ? 0.001
+                                    : 1
+                            "
                             class="rounded-xl border p-3" /></label
                     ><label class="grid gap-2 text-sm"
                         >Condición<select
@@ -1027,6 +1143,23 @@ function printTicket() {
                             <option value="cash">Efectivo</option>
                             <option value="yape">Yape</option>
                             <option value="bcp">BCP</option>
+                            <template v-if="page.props.retailOnly"
+                                ><option
+                                    v-for="[
+                                        key,
+                                        label,
+                                    ] in paymentMethods.filter(
+                                        ([key]) =>
+                                            !['cash', 'yape', 'bcp'].includes(
+                                                key,
+                                            ),
+                                    )"
+                                    :key="key"
+                                    :value="key"
+                                >
+                                    {{ label }}
+                                </option></template
+                            >
                         </select></label
                     ><label
                         v-if="refund.method === 'cash'"

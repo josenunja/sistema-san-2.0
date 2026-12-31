@@ -1,18 +1,35 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
-const props = defineProps<{ slug: string }>();
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+const props = defineProps<{
+    slug: string;
+    scanToCart?: boolean;
+    disabled?: boolean;
+}>();
 type Product = {
     id: number;
     name: string;
     sku: string;
     barcode?: string;
     price_minor: number;
+    measure_unit?: string;
+    measure_scale?: number;
 };
-const emit = defineEmits<{ selected: [product: Product] }>();
+const emit = defineEmits<{
+    selected: [product: Product];
+    scanned: [product: Product];
+    pending: [count: number];
+}>();
+const input = ref<HTMLInputElement | null>(null);
 const term = ref('');
 const results = ref<Product[]>([]);
 const error = ref('');
 const loading = ref(false);
+const pending = ref(0);
+const notice = ref('');
+const scans: string[] = [];
+let processing = false;
+let mounted = true;
+let scanRequest: AbortController | undefined;
 let generation = 0;
 let timer: ReturnType<typeof setTimeout>;
 
@@ -63,10 +80,82 @@ watch(term, (value) => {
     }, 250);
 });
 
-async function handleEnter() {
+async function processScans(): Promise<void> {
+    if (processing) return;
+    processing = true;
+    while (mounted && scans.length && !props.disabled) {
+        const query = scans.shift()!;
+        scanRequest = new AbortController();
+        try {
+            const response = await fetch(
+                `/gestion/${props.slug}/buscar-productos?code=${encodeURIComponent(query)}`,
+                {
+                    headers: { Accept: 'application/json' },
+                    credentials: 'same-origin',
+                    signal: scanRequest.signal,
+                },
+            );
+            if (!response.ok)
+                throw new Error(
+                    `No se pudo leer ${query}. Revisa tu sesión y vuelve a escanearlo.`,
+                );
+            const rows = (await response.json()) as Product[];
+            if (!mounted) break;
+            const product =
+                rows.find((row) => row.barcode === query) ||
+                rows.find((row) => row.sku === query);
+            if (!product) {
+                error.value = `Código no encontrado: ${query}. No se agregó ningún producto.`;
+                notice.value = '';
+            } else {
+                error.value = '';
+                emit('scanned', product);
+                notice.value =
+                    Number(product.measure_scale || 1) > 1
+                        ? `Lectura recibida: ${product.name}. Ingresa la cantidad en ${product.measure_unit}.`
+                        : `Lectura recibida: ${product.name}.`;
+                // Let the parent's weight prompt pause this queue before consuming the next code.
+                await nextTick();
+            }
+        } catch (caught) {
+            if (mounted) error.value = (caught as Error).message;
+        } finally {
+            if (mounted) {
+                pending.value--;
+                emit('pending', pending.value);
+            }
+        }
+    }
+    processing = false;
+}
+
+watch(
+    () => props.disabled,
+    async (disabled) => {
+        if (!disabled && mounted) {
+            await nextTick();
+            input.value?.focus();
+            void processScans();
+        }
+    },
+);
+
+async function handleEnter(event: KeyboardEvent) {
+    if (event.repeat || event.isComposing || props.disabled) return;
     clearTimeout(timer);
     const query = term.value.trim();
     if (!query) return;
+
+    if (props.scanToCart) {
+        // Capturar y limpiar antes de esperar la red: el lector puede enviar otra lectura.
+        term.value = '';
+        results.value = [];
+        scans.push(query);
+        pending.value++;
+        emit('pending', pending.value);
+        void processScans();
+        return;
+    }
 
     // Búsqueda inmediata (típica de lector de código de barras)
     const rows = await performSearch(query);
@@ -90,6 +179,16 @@ function select(product: Product) {
     term.value = '';
     results.value = [];
 }
+
+onMounted(() => {
+    if (props.scanToCart) input.value?.focus();
+});
+onBeforeUnmount(() => {
+    mounted = false;
+    clearTimeout(timer);
+    scanRequest?.abort();
+    emit('pending', 0);
+});
 </script>
 <template>
     <section class="mb-5 rounded-xl border bg-white p-4">
@@ -97,7 +196,9 @@ function select(product: Product) {
             >Buscar en todo el catálogo o leer código de barras
             <div class="relative">
                 <input
+                    ref="input"
                     v-model="term"
+                    :disabled="disabled"
                     autocomplete="off"
                     maxlength="100"
                     class="w-full rounded-lg border p-3 pr-10 focus:ring-2 focus:ring-emerald-500"
@@ -111,10 +212,28 @@ function select(product: Product) {
                 >
             </div>
         </label>
-        <p v-if="error" class="mt-2 text-sm text-red-700">{{ error }}</p>
+        <p v-if="scanToCart" class="mt-2 text-sm text-slate-600">
+            Cada código seguido de Enter agrega el producto. Las unidades se
+            suman de una en una; para kilos, litros o metros se ingresa la
+            cantidad. El stock se descuenta al confirmar el cobro.
+        </p>
+        <p v-if="pending" role="status" class="mt-2 text-sm text-slate-600">
+            Procesando {{ pending }} lectura(s)…
+        </p>
+        <p
+            v-if="notice"
+            aria-live="polite"
+            class="mt-2 text-sm text-emerald-800"
+        >
+            {{ notice }}
+        </p>
+        <p v-if="error" role="alert" class="mt-2 text-sm text-red-700">
+            {{ error }}
+        </p>
         <ul v-if="results.length" class="mt-3 max-h-64 divide-y overflow-auto">
             <li v-for="product in results" :key="product.id">
                 <button
+                    :disabled="disabled"
                     type="button"
                     class="w-full p-3 text-left hover:bg-emerald-50 focus:bg-emerald-50"
                     @click="select(product)"

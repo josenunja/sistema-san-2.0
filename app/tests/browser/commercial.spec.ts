@@ -39,11 +39,22 @@ async function login(page: Page) {
     await page.locator('#password').fill(access.accounts.admin.password);
     await page.locator('[data-test="login-button"]').click();
     await expect(page).toHaveURL(/two-factor-challenge/);
+    const otp = page.locator('input[autocomplete="one-time-code"]');
+    await otp.pressSequentially('012345');
+    await expect(page.locator('[data-slot="input-otp-slot"]')).toHaveText([
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+    ]);
+    await expect(otp).toHaveCSS('color', 'rgba(0, 0, 0, 0)');
+    await expect(otp).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    await otp.clear();
     // Every login uses a new TOTP period; replay protection remains enabled.
     await page.waitForTimeout(31000 - (Date.now() % 30000));
-    await page
-        .locator('input[autocomplete="one-time-code"]')
-        .fill(code(access.accounts.admin.totp));
+    await otp.fill(code(access.accounts.admin.totp));
     await page.getByRole('button', { name: 'Continuar', exact: true }).click();
     await expect(page).toHaveURL(/dashboard|gestion/);
 }

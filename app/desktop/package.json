@@ -1,0 +1,21 @@
+{
+    "name": "sas-san-escritorio-demo",
+    "version": "1.0.0",
+    "private": true,
+    "description": "Aplicación Windows de demostración: ventas, almacenes, inventario y caja",
+    "license": "UNLICENSED",
+    "author": "SAS SAN",
+    "main": "main.cjs",
+    "scripts": {
+        "start": "electron .",
+        "test": "node --test tests/*.test.cjs",
+        "package": "node package-windows.cjs",
+        "test:acceptance": "node acceptance.cjs",
+        "test:retail": "node retail-acceptance.cjs"
+    },
+    "devDependencies": {
+        "electron": "45.8.2",
+        "resedit": "2.0.3"
+    },
+    "productName": "SAS SAN Demo"
+}

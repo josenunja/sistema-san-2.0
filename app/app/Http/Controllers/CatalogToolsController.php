@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Services\BusinessLimits;
 use App\Services\Commerce;
 use App\Services\ProductImages;
+use App\Services\ProductUnits;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
@@ -29,6 +30,8 @@ class CatalogToolsController extends Controller
         DB::select('SELECT pg_advisory_xact_lock(?)', [$tenant]);
         abort_unless(DB::table('products')->where('tenant_id', $tenant)->where('id', $productId)->exists(), 404);
         $data = $request->validate(['sku' => ['required', 'regex:/^[A-Za-z0-9._-]{1,64}$/', Rule::unique('products', 'sku')->where('tenant_id', $tenant)->ignore($productId)], 'name' => 'required|string|max:160', 'price_minor' => 'required|integer|min:0|max:999999999', 'compare_at_minor' => 'nullable|integer|min:1|max:999999999|gt:price_minor', 'published' => 'required|boolean', 'archived' => 'sometimes|boolean', 'minimum_stock' => 'sometimes|integer|min:0|max:1000000', 'barcode' => ['nullable', 'string', 'max:64', Rule::unique('products', 'barcode')->where('tenant_id', $tenant)->ignore($productId)], 'category' => 'nullable|string|max:100', 'audience' => ['sometimes', Rule::in(['women', 'men', 'kids', 'unisex'])], 'trending' => 'sometimes|boolean', 'variant_group' => 'nullable|string|max:100', 'size' => 'nullable|string|max:40', 'color' => 'nullable|string|max:60', 'description' => 'nullable|string|max:3000']);
+        $data = [...$data, ...$request->validate(['measure_unit' => ['sometimes', Rule::in(ProductUnits::UNITS)], 'presentation' => 'nullable|string|max:120'])];
+        $data = app(ProductUnits::class)->productData($tenant, $data, $productId);
         foreach (['category', 'variant_group', 'size', 'color', 'description'] as $field) {
             $data[$field] ??= '';
         }

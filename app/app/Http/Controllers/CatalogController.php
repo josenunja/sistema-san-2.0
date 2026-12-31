@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Services\BusinessLimits;
 use App\Services\Commerce;
 use App\Services\ProductImages;
+use App\Services\ProductUnits;
 use App\Services\ScheduledPrices;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -44,7 +45,7 @@ class CatalogController extends Controller
             ->when($audience !== null, fn ($q) => $q->where('audience', $audience))
             ->when($section === 'trends', fn ($q) => $q->where('trending', true))
             ->when($section === 'promotions', fn ($q) => app(ScheduledPrices::class)->promotions($q))
-            ->when($managing, fn ($q) => $q->orderByDesc('id'), fn ($q) => $q->orderBy('name'))->paginate(20, ['id', 'sku', 'name', 'price_minor', 'compare_at_minor', 'published', 'archived', 'barcode', 'minimum_stock', 'category', 'audience', 'trending', 'variant_group', 'size', 'color', 'description', DB::raw('(image_path IS NOT NULL) AS has_image')])->withQueryString();
+            ->when($managing, fn ($q) => $q->orderByDesc('id'), fn ($q) => $q->orderBy('name'))->paginate(20, ['id', 'sku', 'name', 'price_minor', 'compare_at_minor', 'published', 'archived', 'barcode', 'minimum_stock', 'category', 'audience', 'trending', 'variant_group', 'size', 'color', 'description', DB::raw('(image_path IS NOT NULL) AS has_image'), ...(config('business.retail_only') ? ['measure_unit', 'measure_scale', 'presentation'] : [])])->withQueryString();
         if (! $managing) {
             app(ScheduledPrices::class)->decorate((int) $tenant->id, $products->getCollection(), 'web');
         }
@@ -123,6 +124,8 @@ class CatalogController extends Controller
             'price_minor' => ['required', 'integer', 'min:0', 'max:999999999'],
             'published' => ['required', 'boolean'], 'archived' => 'sometimes|boolean', 'minimum_stock' => 'sometimes|integer|min:0|max:1000000', 'barcode' => ['nullable', 'string', 'max:64', Rule::unique('products', 'barcode')->where('tenant_id', $tenant->id)],
             'category' => ['nullable', 'string', 'max:100'],
+            'measure_unit' => ['sometimes', Rule::in(ProductUnits::UNITS)],
+            'presentation' => 'nullable|string|max:120',
             'audience' => ['sometimes', Rule::in(['women', 'men', 'kids', 'unisex'])],
             'trending' => ['sometimes', 'boolean'],
             'compare_at_minor' => ['nullable', 'integer', 'min:1', 'max:999999999', 'gt:price_minor'],
@@ -139,6 +142,7 @@ class CatalogController extends Controller
         $data['trending'] ??= false;
         $data['sku'] ??= 'PRD-'.strtoupper((string) Str::ulid());
         unset($data['image']);
+        $data = app(ProductUnits::class)->productData((int) $tenant->id, $data);
         DB::transaction(function () use ($data, $tenant, $request) {
             $id = DB::table('products')->insertGetId([...$data, 'tenant_id' => $tenant->id]);
             $file = $request->file('image');

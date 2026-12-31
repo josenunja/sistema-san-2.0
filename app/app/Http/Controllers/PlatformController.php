@@ -126,7 +126,7 @@ class PlatformController extends Controller
 
     public function setup(Request $request): Response
     {
-        abort_unless(app()->environment('local', 'native') && ! DB::table('users')->exists(), 404);
+        abort_unless($this->setupAllowed($request) && ! DB::table('users')->exists(), 404);
         abort_if(config('business.single') && DB::table('tenants')->exists(), 404);
 
         return Inertia::render('Setup', ['businessDefaults' => ['name' => config('business.name'), 'slug' => config('business.slug'), 'type' => config('business.type')]]);
@@ -134,7 +134,7 @@ class PlatformController extends Controller
 
     public function initialize(Request $request, Commerce $commerce): RedirectResponse
     {
-        abort_unless(app()->environment('local', 'native'), 404);
+        abort_unless($this->setupAllowed($request), 404);
         $data = $request->validate(['name' => 'required|string|max:100', 'email' => 'required|email|max:254', 'password' => 'required|string|min:12|max:200|confirmed', 'business' => 'required|string|max:160', 'slug' => 'required|regex:/^[a-z0-9]+(?:-[a-z0-9]+)*$/|max:80', 'local_confirmation' => 'accepted']);
         $type = $request->validate(['business_type' => ['sometimes', Rule::in(BusinessTypes::VALUES)]])['business_type'] ?? 'general';
         if (config('business.single') && config('business.slug') && $data['slug'] !== config('business.slug')) {
@@ -153,5 +153,12 @@ class PlatformController extends Controller
         });
 
         return redirect('/login')->with('status', 'Cuenta local creada. Ingresa y activa la verificación en dos pasos.');
+    }
+
+    private function setupAllowed(Request $request): bool
+    {
+        $token = (string) config('desktop.setup_token');
+
+        return app()->environment('local', 'native') || (config('desktop.installed') && strlen($token) >= 32 && hash_equals($token, (string) $request->header('X-SAS-Setup-Token')));
     }
 }

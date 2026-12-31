@@ -38,7 +38,7 @@ jobs:
         with:
           php-version: '8.4'
           extensions: pdo_pgsql, gd, sodium, intl, zip
-          tools: composer:v2
+          tools: composer:2.11.4
           coverage: none
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
@@ -49,6 +49,7 @@ jobs:
           npm ci --ignore-scripts
           cp .env.example .env
           php artisan key:generate
+          docker exec "${{ job.services.postgres.id }}" psql -v ON_ERROR_STOP=1 -U sas_owner -d sas_san_test -c 'CREATE ROLE sas_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS'
           php artisan migrate --force
           php artisan platform:runtime
           php artisan wayfinder:generate --with-form
@@ -59,13 +60,14 @@ jobs:
           vendor/bin/phpstan analyse --memory-limit=512M
           npm run check
           npm run types:check
+          npm run test:scripts
           npm run build
       - name: Runtime RLS and commerce tests
         env:
           APP_ENV: testing
           DB_USERNAME: sas_runtime
         run: |
-          php artisan test --filter='Tenant|Commerce|Offline|Platform|Catalog|Customer|Fiscal|StoreOnboarding|SingleBusiness|JornadaCompleta|LocalDelivery|StoreAccess'
+          php artisan test
           php artisan testing:stock-race
           php artisan testing:operation-races
       - name: Dependency review

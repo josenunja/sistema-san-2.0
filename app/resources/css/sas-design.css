@@ -71,7 +71,7 @@
 }
 .setup-page {
     min-height: 100svh;
-    padding: 32px max(28px, calc((100vw - 1220px)/2));
+    padding: 32px max(28px, calc((100vw - 1220px) / 2));
     background:
         radial-gradient(ellipse at 9% 49%, #dbeade80, transparent 45%), #f6f8f5;
 }
@@ -1037,6 +1037,10 @@
 .business-content h1 {
     letter-spacing: -1.1px;
     font-weight: 650;
+}
+.business-content :where(select, fieldset) {
+    min-width: 0;
+    max-width: 100%;
 }
 .business-content :where(.rounded-2xl.border.bg-white) {
     border-color: #e5ece5;
@@ -4745,17 +4749,17 @@
     color: #dce9df;
     font-size: 11px;
 }
-.premium-auth-form input {
+.premium-auth-form input:where(:not([data-input-otp])) {
     min-height: 48px;
     border-color: rgb(130 161 140 / 25%) !important;
     background: rgb(255 255 255 / 4%) !important;
     color: #f5faf6 !important;
     box-shadow: none !important;
 }
-.premium-auth-form input::placeholder {
+.premium-auth-form input:where(:not([data-input-otp]))::placeholder {
     color: #66796c;
 }
-.premium-auth-form input:focus {
+.premium-auth-form input:where(:not([data-input-otp])):focus {
     border-color: #539e6d !important;
     box-shadow: 0 0 0 3px rgb(72 155 101 / 13%) !important;
 }
@@ -4917,7 +4921,7 @@
     .premium-auth-form .premium-auth-separator {
         margin-block: 16px;
     }
-    .premium-auth-form input,
+    .premium-auth-form input:where(:not([data-input-otp])),
     .premium-auth-form .premium-passkey button[type='button'],
     .premium-auth-form button[type='submit'] {
         min-height: 43px;
