@@ -275,8 +275,7 @@ const accountReady = computed(
                             form.processing
                                 ? 'Creando tu espacio…'
                                 : 'Crear mi cuenta y empresa'
-                        }}</span
-                        ><ArrowRight :size="18" />
+                        }}</span><ArrowRight :size="18" />
                     </button>
                     <p class="setup-note">
                         <ShieldCheck :size="14" /> Después configurarás la

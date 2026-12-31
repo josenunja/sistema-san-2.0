@@ -8,6 +8,8 @@ Se instaló la revisión en una central nueva con su propio PostgreSQL `sas_san_
 
 Verificación local de publicación con 194 casos PHP aprobados, dos omitidos, 2.189 aserciones, cinco pruebas de concurrencia y 14 pruebas Node aprobadas. El flujo de CI crea el rol restringido antes de las migraciones que conceden permisos a ese rol.
 
+La auditoría de publicación señaló seis dependencias Composer y tres paquetes de la compilación Node. Se actualizaron a versiones compatibles, conservando Laravel 13.46.0 y Electron 45.8.2. Las auditorías verificadas de Composer, npm y Electron quedaron sin avisos. La descarga se reconstruyó con los paquetes PHP de producción y el frontend actualizado, y se repitieron las pruebas PostgreSQL y de Node.
+
 La revisión local está en `output/instalador-2.0.2-escritorio/`. El instalador carece de firma Authenticode. Quedan la conexión del celular o lector y la aceptación con los equipos y el respaldo externo del negocio. El alcance y las cuentas siguen descritos en [Instalación Windows](INSTALACION_ESCRITORIO.md).
 
 ## Instalador Windows 2.0.1 y alcance de escritorio — 30/12/2026

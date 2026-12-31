@@ -39,8 +39,7 @@ const page = usePage();
                     <span><Layers3 :size="25" /></span>
                     <strong v-if="page.props.singleBusiness">{{
                         page.props.name
-                    }}</strong
-                    ><strong v-else>SAS<em>SAN</em></strong>
+                    }}</strong><strong v-else>SAS<em>SAN</em></strong>
                 </Link>
                 <div class="premium-auth-story-copy">
                     <span class="premium-auth-eyebrow"
